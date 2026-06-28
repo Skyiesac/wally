@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import datetime
 import os
-from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -10,7 +10,9 @@ import time
 from typing import Awaitable, Callable
 
 from celery import Task
+from celery.exceptions import Retry
 
+from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.database import SessionLocal
 from app.llm.prompts import BUILD_REPAIR_SYSTEM_PROMPT
 from app.llm.providers import get_provider
@@ -18,8 +20,14 @@ from app.config import settings
 from app.models.app_models import Build, BuildStatus
 from app.storage.providers import get_storage_provider
 from app.tasks.celery_app import celery_app
-from app.validation.validators import validate_dart_code
-from app.websocket.manager import ws_manager
+from app.validation.validators import normalize_generated_dart, validate_dart_code
+from app.websocket.manager import send_build_event
+
+FLUTTER_BUILD_COMMAND = (
+    "flutter pub get"
+    " && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib"
+    " && flutter build apk --release --no-pub"
+)
 
 
 class DatabaseTask(Task):
@@ -37,26 +45,35 @@ class DatabaseTask(Task):
             self._db = None
 
 
-@celery_app.task(bind=True, base=DatabaseTask, max_retries=2)
+class FlutterBuildError(RuntimeError):
+    pass
+
+
+@celery_app.task(bind=True, base=DatabaseTask, max_retries=settings.MAX_BUILD_RETRIES)
 def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: str | None = None) -> dict:
-    """Execute Flutter APK build in Docker container."""
-    build = self.db.query(Build).filter(Build.id == build_id).first()
+    """Compile and publish the APK for a saved build."""
+    build = self.db.query(Build).filter(Build.id == build_id).with_for_update().first()
     if build is None:
         raise ValueError(f"Build not found: {build_id}")
+    if build.status not in (BuildStatus.PENDING, BuildStatus.QUEUED):
+        status = build.status.value
+        self.db.commit()
+        return {"build_id": build_id, "status": status}
 
     build.status = BuildStatus.BUILDING
     build.started_at = datetime.utcnow()
     self.db.commit()
     _fire_and_forget(
-        lambda: ws_manager.send_personal_message(
+        lambda: send_build_event(
             {"type": "build_started", "build_id": build_id}, build.user_id
         )
     )
 
     project_dir = None
+    retrying = False
     try:
         project_dir = _prepare_build_directory(build_id)
-        result = _run_docker_build(build_id, project_dir)
+        result = _run_flutter_build(build_id, project_dir)
         if not result["success"]:
             repair_result = _attempt_ai_build_repair(
                 build_id=build_id,
@@ -75,27 +92,44 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
             build.status = BuildStatus.SUCCESS
             build.apk_path = remote_key
             build.apk_size = result["apk_size"]
-            build.build_log = result["log"]
             build.completed_at = datetime.utcnow()
+            self.db.commit()
             _fire_and_forget(
-                lambda: _notify_build_complete(storage, build_id, build.user_id, build.apk_path)
+                lambda: _notify_build_complete(build_id, build.user_id)
             )
         else:
-            raise Exception(result["error"])
+            raise FlutterBuildError(_compiler_error_summary(result["error"]))
     except Exception as e:
+        self.db.refresh(build, attribute_names=["error_log"])
+        if isinstance(e, FlutterBuildError):
+            build.error_log = f"{e}\n\n{build.error_log or ''}".rstrip()
+        else:
+            build.error_log = f"{build.error_log or ''}{e}\n"
+        if (
+            not isinstance(e, FlutterBuildError)
+            and not self.request.called_directly
+            and self.request.retries < self.max_retries
+        ):
+            build.status = BuildStatus.QUEUED
+            self.db.commit()
+            try:
+                self.retry(exc=e, countdown=60)
+            except Retry:
+                retrying = True
+                raise
+            except Exception as retry_error:
+                build.error_log += f"Could not retry the build ({type(retry_error).__name__}).\n"
         build.status = BuildStatus.FAILED
-        build.error_log = str(e)
+        build.completed_at = datetime.utcnow()
         self.db.commit()
         _fire_and_forget(
-            lambda: ws_manager.send_personal_message(
+            lambda: send_build_event(
                 {"type": "build_failed", "build_id": build_id, "error": build.error_log},
                 build.user_id,
             )
         )
-        if self.request.retries < self.max_retries:
-            raise self.retry(exc=e, countdown=60)
     finally:
-        if project_dir is not None:
+        if project_dir is not None and not retrying:
             shutil.rmtree(project_dir, ignore_errors=True)
         self.db.commit()
 
@@ -142,9 +176,9 @@ def _fire_and_forget(coro_factory: Callable[[], Awaitable[None]]) -> None:
         loop.create_task(coro_factory())
 
 
-async def _notify_build_complete(storage, build_id: str, user_id: str, apk_path: str) -> None:
-    download_url = await storage.get_file_url(apk_path)
-    await ws_manager.send_personal_message(
+async def _notify_build_complete(build_id: str, user_id: str) -> None:
+    download_url = f"/api/builds/{build_id}/download"
+    await send_build_event(
         {"type": "build_complete", "build_id": build_id, "download_url": download_url},
         user_id,
     )
@@ -157,7 +191,15 @@ def _prepare_build_directory(build_id: str) -> str:
     return project_dir
 
 
-def _run_docker_build(build_id: str, project_dir: str) -> dict:
+def _run_flutter_build(build_id: str, project_dir: str) -> dict:
+    if TemplateManager.update_staged_widget_wrapper(project_dir):
+        _append_build_log(build_id, "Updated the staged Flutter widget wrapper.\n")
+    if settings.BUILD_RUNNER == "local":
+        command = ["sh", "-c", FLUTTER_BUILD_COMMAND]
+        _append_build_log(build_id, "Starting APK build with the worker’s Flutter SDK.\n")
+        result = _run_logged_command(build_id, command, cwd=project_dir, timeout=settings.BUILD_TIMEOUT)
+        return _flutter_build_result(result, project_dir, result.stdout)
+
     """Run Flutter build in Docker container."""
     cmd = _docker_build_command(project_dir)
     _append_build_log(
@@ -177,7 +219,7 @@ def _run_docker_build(build_id: str, project_dir: str) -> dict:
         result = _run_logged_command(build_id, sudo_cmd)
         combined_log += result.stdout
     if result.returncode != 0 and _local_flutter_available():
-        local_cmd = ["sh", "-c", "flutter pub get && flutter build apk --release"]
+        local_cmd = ["sh", "-c", FLUTTER_BUILD_COMMAND]
         _append_build_log(
             build_id,
             "\nDocker build did not complete. Retrying with local Flutter...\n"
@@ -185,11 +227,24 @@ def _run_docker_build(build_id: str, project_dir: str) -> dict:
         )
         result = _run_logged_command(build_id, local_cmd, cwd=project_dir)
         combined_log += result.stdout
+    return _flutter_build_result(result, project_dir, combined_log)
+
+
+def _flutter_build_result(result: subprocess.CompletedProcess, project_dir: str, log: str) -> dict:
     if result.returncode == 0:
         apk_path = f"{project_dir}/build/app/outputs/flutter-apk/app-release.apk"
         size = os.path.getsize(apk_path)
-        return {"success": True, "apk_path": apk_path, "apk_size": size, "log": combined_log}
-    return {"success": False, "error": result.stderr, "log": combined_log}
+        return {"success": True, "apk_path": apk_path, "apk_size": size, "log": log}
+    return {"success": False, "error": result.stderr, "log": log}
+
+
+def _compiler_error_summary(output: str) -> str:
+    diagnostics = [
+        line.strip()
+        for line in output.splitlines()
+        if re.search(r"^\s*error\s+•|\.dart:\d+:\d+:\s*Error:", line)
+    ]
+    return "\n".join(dict.fromkeys(diagnostics)) if diagnostics else output
 
 
 def _docker_build_command(project_dir: str) -> list[str]:
@@ -199,7 +254,7 @@ def _docker_build_command(project_dir: str) -> list[str]:
         "-w", "/workspace",
         "ghcr.io/cirruslabs/flutter:3.16.0",
         "sh", "-c",
-        "flutter pub get && flutter build apk --release",
+        FLUTTER_BUILD_COMMAND,
     ]
 
 
@@ -246,7 +301,10 @@ def _attempt_ai_build_repair(
             return _run_ai_commands(build_id, project_dir, plan["commands"])
         _append_build_log(build_id, "AI repair gave up: no narrow safe fix found.\n", error=True)
     except Exception as e:
-        _append_build_log(build_id, f"AI repair failed: {e}\n", error=True)
+        provider_error = e.__cause__ if type(e) is ValueError and e.__cause__ else e
+        status = getattr(provider_error, "status_code", None) or getattr(provider_error, "code", None)
+        detail = f"HTTP {status}" if isinstance(status, int) else type(e).__name__
+        _append_build_log(build_id, f"AI repair failed ({detail}).\n", error=True)
     return None
 
 
@@ -283,6 +341,7 @@ def _parse_repair_plan(raw: str) -> dict:
 
 
 def _apply_ai_code_repair(build_id: str, project_dir: str, generated_code: str) -> dict | None:
+    generated_code = normalize_generated_dart(generated_code)
     validation = validate_dart_code(generated_code)
     if not validation.is_valid or validation.component_name is None:
         _append_build_log(
@@ -291,23 +350,11 @@ def _apply_ai_code_repair(build_id: str, project_dir: str, generated_code: str) 
             error=True,
         )
         return None
-    generated_path = Path(project_dir) / "lib" / "generated_app.dart"
-    generated_path.write_text(
-        "// THIS FILE IS AUTO-GENERATED\n"
-        "import 'package:flutter/material.dart';\n"
-        "import 'dart:math';\n"
-        "import 'dart:async';\n\n"
-        f"{generated_code}\n\n"
-        "class GeneratedWidget extends StatelessWidget {\n"
-        "  const GeneratedWidget({Key? key}) : super(key: key);\n\n"
-        "  @override\n"
-        "  Widget build(BuildContext context) {\n"
-        f"    return const {validation.component_name}();\n"
-        "  }\n"
-        "}\n"
+    TemplateManager(FLUTTER_TEMPLATE_DIR).write_generated_widget(
+        project_dir, generated_code, validation.component_name,
     )
     _append_build_log(build_id, "Applied AI replacement widget. Rebuilding once...\n")
-    return _run_docker_build(build_id, project_dir)
+    return _run_flutter_build(build_id, project_dir)
 
 
 def _run_ai_commands(build_id: str, project_dir: str, commands: list) -> dict | None:
@@ -321,7 +368,7 @@ def _run_ai_commands(build_id: str, project_dir: str, commands: list) -> dict | 
         combined_log += result.stdout
         if result.returncode != 0:
             return {"success": False, "error": result.stderr, "log": combined_log}
-    return _run_docker_build(build_id, project_dir)
+    return _run_flutter_build(build_id, project_dir)
 
 
 def _is_allowed_ai_command(command: object) -> bool:

@@ -1,4 +1,5 @@
 import shutil
+from stat import S_ISREG
 from pathlib import Path
 
 from app.config import settings
@@ -14,17 +15,25 @@ class LocalStorageProvider(StorageProvider):
     async def upload_file(self, local_path: str, remote_key: str) -> str:
         destination = self.base_path / remote_key
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_path, destination)
+        # Let the shared storage directory determine the APK's security label.
+        shutil.copyfile(local_path, destination)
         return remote_key
 
     async def download_file(self, remote_key: str, local_path: str) -> str:
-        source = self.base_path / remote_key
-        if not source.exists():
-            raise FileNotFoundError(f"File not found: {remote_key}")
+        source = self.artifact_path(remote_key)
         destination = Path(local_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        shutil.copyfile(source, destination)
         return local_path
+
+    def artifact_path(self, remote_key: str) -> Path:
+        base = self.base_path.resolve()
+        candidate = (base / remote_key).resolve()
+        if not candidate.is_relative_to(base) or not S_ISREG(candidate.stat().st_mode):
+            raise FileNotFoundError(f"File not found: {remote_key}")
+        with candidate.open("rb"):
+            pass
+        return candidate
 
     async def delete_file(self, remote_key: str) -> bool:
         path = self.base_path / remote_key

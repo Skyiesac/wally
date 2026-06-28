@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,7 +13,7 @@ class Settings(BaseSettings):
     OPENAI_API_KEY: str | None = None
     ANTHROPIC_API_KEY: str | None = None
     GEMINI_API_KEY: str | None = None
-    GEMINI_MODEL: str = "gemini-flash-latest"  
+    GEMINI_MODEL: str = "gemini-3.8-flash"
     DEFAULT_LLM_PROVIDER: str = "openai"
     LLM_TEMPERATURE: float = 0.7
     LLM_MAX_TOKENS: int = 8192
@@ -20,12 +22,18 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
     BUILD_TIMEOUT: int = 900  # 15 minutes
     MAX_BUILD_RETRIES: int = 2
+    BUILD_USE_CELERY: bool = False
+    BUILD_RUNNER: Literal["docker", "local"] = "docker"
     STORAGE_TYPE: str = "local"  # or "s3"
     LOCAL_STORAGE_PATH: str = "./storage/apks"
     S3_BUCKET_NAME: str | None = None
     S3_ENDPOINT_URL: str | None = None
     S3_ACCESS_KEY: str | None = None
     S3_SECRET_KEY: str | None = None
+
+    @property
+    def use_build_worker(self) -> bool:
+        return self.BUILD_USE_CELERY or self.ENVIRONMENT != "development"
 
 
 settings = Settings()

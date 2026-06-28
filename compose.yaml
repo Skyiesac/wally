@@ -1,0 +1,105 @@
+# Preserve the PostgreSQL volume from the original backend Compose project.
+name: backend
+
+x-backend-environment: &backend-environment
+  DATABASE_URL: postgresql://wally:wally_dev_password@postgres:5432/wally
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  LOCAL_STORAGE_PATH: /app/storage/apks
+  BUILD_USE_CELERY: "true"
+
+x-backend: &backend
+  env_file:
+    - path: ./backend/.env
+      required: false
+  volumes:
+    - ./backend/app:/app/app:ro,z
+    - build_projects:/tmp/builds
+    - ./backend/storage/apks:/app/storage/apks:z
+  init: true
+
+services:
+  frontend:
+    profiles: [full]
+    build: ./wally-frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WALLY_FRONTEND_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    <<: *backend
+    build:
+      context: ./backend
+      target: api
+    environment: *backend-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WALLY_API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  worker:
+    <<: *backend
+    profiles: [apk, full]
+    build:
+      context: ./backend
+      target: worker
+    environment:
+      <<: *backend-environment
+      BUILD_RUNNER: local
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./backend/app:/app/app:ro,z
+      - build_projects:/tmp/builds
+      - ./backend/storage/apks:/app/storage/apks:z
+      - gradle_cache:/root/.gradle
+      - pub_cache:/root/.pub-cache
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wally
+      POSTGRES_PASSWORD: wally_dev_password
+      POSTGRES_DB: wally
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wally -d wally"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+volumes:
+  postgres_data:
+  build_projects:
+  gradle_cache:
+  pub_cache:

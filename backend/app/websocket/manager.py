@@ -1,7 +1,16 @@
+import asyncio
 import json
+import logging
 from typing import Dict, Set
 
 from fastapi import WebSocket
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+BUILD_EVENTS_CHANNEL = "wally:build-events"
 
 
 class ConnectionManager:
@@ -43,3 +52,29 @@ class ConnectionManager:
 
 
 ws_manager = ConnectionManager()
+
+
+async def send_build_event(message: dict, user_id: str) -> None:
+    if not settings.use_build_worker:
+        await ws_manager.send_personal_message(message, user_id)
+        return
+
+    try:
+        async with Redis.from_url(settings.REDIS_URL) as redis:
+            await redis.publish(BUILD_EVENTS_CHANNEL, json.dumps({"user_id": user_id, "message": message}))
+    except RedisError:
+        logger.warning("Could not publish build status to Redis")
+
+
+async def relay_build_events() -> None:
+    while True:
+        try:
+            async with Redis.from_url(settings.REDIS_URL) as redis, redis.pubsub() as subscriber:
+                await subscriber.subscribe(BUILD_EVENTS_CHANNEL)
+                async for event in subscriber.listen():
+                    if event["type"] == "message":
+                        data = json.loads(event["data"])
+                        await ws_manager.send_personal_message(data["message"], data["user_id"])
+        except RedisError:
+            logger.warning("Build status relay disconnected from Redis")
+            await asyncio.sleep(2)

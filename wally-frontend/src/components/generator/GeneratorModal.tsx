@@ -32,40 +32,17 @@ const PROMPT_MAX_LENGTH = 2000
 const PROMPT_MAX_HEIGHT = 176
 const PROMPT_MIN_HEIGHT = 88
 
-type PreviewElement = {
-  id: string
-  type: 'text' | 'stat' | 'list' | 'input' | 'progress' | 'image' | 'button'
-  label: string
-  value?: string
-  items?: string[]
-}
+type PreviewSpec = NonNullable<GenerationResponse['preview']>
+type PreviewScreen = PreviewSpec['screens'][number]
+type PreviewElement = PreviewScreen['elements'][number]
+type PreviewAction = PreviewScreen['actions'][number]
 
-type PreviewAction = {
-  id: string
-  label: string
-  effect: 'navigate' | 'append' | 'toggle' | 'increment' | 'decrement'
-  target: string
-}
-
-type PreviewScreen = {
-  id: string
-  title: string
-  subtitle?: string
-  elements: PreviewElement[]
-  actions: PreviewAction[]
-}
-
-type PreviewSpec = {
-  app_name: string
-  theme?: {
-    primary_color?: string
-    accent_color?: string
-  }
-  screens: PreviewScreen[]
-}
-
-type GenerationResponseWithPreview = GenerationResponse & {
-  preview?: PreviewSpec | null
+function textOnColor(hex: string) {
+  const channels = [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255)
+  const [red, green, blue] = channels.map((channel) =>
+    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+  )
+  return red * 0.2126 + green * 0.7152 + blue * 0.0722 > 0.179 ? '#18181b' : '#ffffff'
 }
 
 function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefined; appName: string }) {
@@ -76,15 +53,24 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
   const title = appName.trim() || preview?.app_name || activeScreen?.title || 'Preview'
   const primaryColor = preview?.theme?.primary_color || '#7c3f2d'
   const accentColor = preview?.theme?.accent_color || '#f0ebe3'
+  const backgroundColor = preview?.theme?.background_color || '#f7f7fa'
+  const surfaceColor = preview?.theme?.surface_color || '#ffffff'
+  const textColor = preview?.theme?.text_color || '#211f28'
+  const primaryTextColor = textOnColor(primaryColor)
 
   useEffect(() => {
-    setActiveScreenId(screens[0]?.id ?? '')
+    setActiveScreenId(preview?.screens[0]?.id ?? '')
     setValues({})
   }, [preview])
 
-  const readValue = (element: PreviewElement) => values[element.id] ?? element.value ?? ''
+  const valueKey = (elementId: string) => `${activeScreen?.id}/${elementId}`
+  const readValue = (element: PreviewElement) => values[valueKey(element.id)] ?? element.value ?? ''
+  const displayValue = (element: PreviewElement) => {
+    const value = readValue(element)
+    return typeof value === 'boolean' ? (value ? 'On' : 'Off') : value
+  }
   const readItems = (element: PreviewElement) => {
-    const value = values[element.id]
+    const value = values[valueKey(element.id)]
     return Array.isArray(value) ? value : element.items ?? []
   }
 
@@ -94,38 +80,41 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
       if (target) setActiveScreenId(target.id)
       return
     }
-    const targetElement =
-      activeScreen?.elements.find((element) => element.id === action.target) ??
-      activeScreen?.elements.find((element) => element.type === 'list') ??
-      activeScreen?.elements[0]
+    const targetElement = activeScreen?.elements.find((element) => element.id === action.target)
     if (!targetElement) return
+    const targetKey = valueKey(targetElement.id)
 
     setValues((current) => {
-      const next = { ...current }
-      const currentValue = next[targetElement.id] ?? targetElement.value ?? ''
+      const currentValue = current[targetKey] ?? targetElement.value ?? ''
       if (action.effect === 'append') {
+        const source = activeScreen?.elements.find((element) => element.id === action.input_id && element.type === 'input')
+        if (!source) return current
+        const sourceKey = valueKey(source.id)
+        const input = String(current[sourceKey] ?? source.value ?? '').trim()
+        if (!input) return current
         const items = Array.isArray(currentValue) ? currentValue : targetElement.items ?? []
-        next[targetElement.id] = [...items, `${action.label} ${items.length + 1}`]
+        return { ...current, [targetKey]: [...items, input], [sourceKey]: '' }
       }
       if (action.effect === 'toggle') {
-        next[targetElement.id] = !(typeof currentValue === 'boolean' ? currentValue : false)
+        const isOn = currentValue === true || /^(true|on)$/i.test(String(currentValue).trim())
+        return { ...current, [targetKey]: !isOn }
       }
-      if (action.effect === 'increment' || action.effect === 'decrement') {
-        const numberValue = Number.parseInt(String(currentValue || 0), 10) || 0
-        next[targetElement.id] = action.effect === 'increment' ? numberValue + 1 : Math.max(0, numberValue - 1)
-      }
-      return next
+      const numberValue = Number.parseInt(String(currentValue), 10) || 0
+      return { ...current, [targetKey]: numberValue + (action.effect === 'increment' ? 1 : -1) }
     })
   }
 
   const renderElement = (element: PreviewElement) => {
+    if (element.type === 'heading') {
+      return <h5 key={element.id} className="text-base font-semibold tracking-tight">{element.label || displayValue(element)}</h5>
+    }
     if (element.type === 'list') {
       const items = readItems(element)
       return (
         <div key={element.id} className="space-y-2">
-          {element.label && <p className="text-xs font-semibold text-ink-500">{element.label}</p>}
+          {element.label && <p className="text-xs font-semibold">{element.label}</p>}
           {items.map((item, index) => (
-            <div key={`${element.id}-${index}`} className="rounded-lg border border-earth-200 bg-white p-3 text-sm text-ink-700">
+            <div key={`${element.id}-${index}`} className="rounded-lg p-3 text-sm" style={{ backgroundColor: surfaceColor }}>
               {item}
             </div>
           ))}
@@ -134,20 +123,21 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
     }
     if (element.type === 'stat') {
       return (
-        <div key={element.id} className="rounded-lg border border-earth-200 bg-white p-3">
-          <p className="text-xs text-ink-400">{element.label}</p>
-          <p className="mt-1 text-2xl font-bold text-clay-800">{readValue(element)}</p>
+        <div key={element.id} className="rounded-xl p-3" style={{ backgroundColor: surfaceColor }}>
+          <p className="text-xs opacity-80">{element.label}</p>
+          <p className="mt-1 text-2xl font-semibold tabular-nums">{displayValue(element)}</p>
         </div>
       )
     }
     if (element.type === 'input') {
       return (
         <label key={element.id} className="block">
-          <span className="text-xs font-semibold text-ink-500">{element.label}</span>
+          <span className="text-xs font-semibold">{element.label}</span>
           <input
             value={String(readValue(element))}
-            onChange={(event) => setValues((current) => ({ ...current, [element.id]: event.target.value }))}
-            className="mt-1 w-full rounded-lg border border-earth-300 bg-white px-3 py-2 text-sm text-ink-800 focus:outline-none focus:ring-2 focus:ring-clay-400"
+            onChange={(event) => setValues((current) => ({ ...current, [valueKey(element.id)]: event.target.value }))}
+            className="mt-1 w-full rounded-lg border border-current/20 px-3 py-2 text-sm"
+            style={{ backgroundColor: surfaceColor }}
           />
         </label>
       )
@@ -155,8 +145,8 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
     if (element.type === 'progress') {
       const percent = Math.min(100, Math.max(0, Number.parseInt(String(readValue(element)), 10) || 0))
       return (
-        <div key={element.id} className="rounded-lg border border-earth-200 bg-white p-3">
-          <div className="flex justify-between text-xs text-ink-500">
+        <div key={element.id} className="rounded-lg p-3" style={{ backgroundColor: surfaceColor }}>
+          <div className="flex justify-between text-xs">
             <span>{element.label}</span>
             <span>{percent}%</span>
           </div>
@@ -175,26 +165,24 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
       )
     }
     if (element.type === 'button') {
-      const buttonAction =
-        activeScreen?.actions.find((action) => action.target === element.id) ??
-        activeScreen?.actions.find((action) => action.effect !== 'navigate') ??
-        activeScreen?.actions[0]
+      const buttonAction = activeScreen?.actions.find((action) => action.id === element.action_id)
+      if (!buttonAction) return null
       return (
         <button
           key={element.id}
           type="button"
-          onClick={() => buttonAction && applyAction(buttonAction)}
-          className="w-full rounded-xl px-4 py-3 text-sm font-semibold text-white transition-all hover:brightness-110 active:scale-[0.98]"
-          style={{ backgroundColor: primaryColor, boxShadow: `0 4px 14px ${primaryColor}40` }}
+          onClick={() => applyAction(buttonAction)}
+          className="w-full rounded-xl px-4 py-3 text-sm font-semibold transition-all hover:brightness-110 active:scale-[0.98]"
+          style={{ backgroundColor: primaryColor, color: primaryTextColor }}
         >
-          {element.label || 'Tap me'}
+          {element.label || buttonAction.label}
         </button>
       )
     }
     return (
-      <div key={element.id} className="rounded-lg border border-earth-200 bg-white p-3">
-        <p className="text-sm font-semibold text-ink-800">{element.label}</p>
-        {element.value && <p className="mt-1 text-xs leading-relaxed text-ink-500">{readValue(element)}</p>}
+      <div key={element.id} className="space-y-1 text-sm leading-relaxed">
+        {element.label && <p className="font-medium">{element.label}</p>}
+        {displayValue(element) !== '' && <p className="opacity-80">{displayValue(element)}</p>}
       </div>
     )
   }
@@ -202,34 +190,35 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
   if (!activeScreen) {
     return (
       <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-        Preview was not returned by the backend. Generate again so the backend can create an app preview.
+        The interactive preview is unavailable. You can still review the Flutter code or build the APK.
       </div>
     )
   }
 
-  return (
-    <div className="mx-auto w-full max-w-[300px]">
-      <div className="rounded-[2rem] border-[9px] border-ink-900 bg-ink-900 shadow-paper">
-        <div className="overflow-hidden rounded-[1.45rem] bg-earth-50">
-          <div className="flex items-center justify-between px-4 py-3 text-white" style={{ backgroundColor: primaryColor }}>
-            <div>
-              <p className="text-[11px] uppercase tracking-wide text-white/70">Preview</p>
-              <h3 className="max-w-[170px] truncate text-base font-semibold text-white">{title}</h3>
-            </div>
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-sm font-semibold">
-              {screens.length}
-            </div>
-          </div>
+  const inlineActionIds = new Set(
+    activeScreen.elements.filter((element) => element.type === 'button').map((element) => element.action_id)
+  )
+  const footerActions = activeScreen.actions.filter((action) => !inlineActionIds.has(action.id))
 
-          <div className="flex min-h-[380px] flex-col px-4 py-4">
+  return (
+    <figure className="mx-auto w-full max-w-[350px]">
+      <div className="rounded-[2rem] border-[9px] border-ink-900 bg-ink-900 shadow-paper">
+        <div className="overflow-hidden rounded-[1.45rem]" style={{ backgroundColor, color: textColor }}>
+          <h3 className="truncate px-4 py-3 text-base font-semibold" style={{ backgroundColor: primaryColor, color: primaryTextColor }}>
+            {title}
+          </h3>
+
+          <div className="flex max-h-[480px] min-h-[320px] flex-col overflow-y-auto px-4 py-4">
             {screens.length > 1 && (
-              <div className="mb-4 grid rounded-full bg-earth-200 p-1 text-xs font-medium text-ink-600" style={{ gridTemplateColumns: `repeat(${screens.length}, minmax(0, 1fr))` }}>
+              <div className="mb-4 grid rounded-full p-1 text-xs font-medium" style={{ backgroundColor: surfaceColor, gridTemplateColumns: `repeat(${screens.length}, minmax(0, 1fr))` }}>
                 {screens.map((screen) => (
                   <button
                     key={screen.id}
                     type="button"
                     onClick={() => setActiveScreenId(screen.id)}
-                    className={`truncate rounded-full px-2 py-2 transition-colors ${activeScreen.id === screen.id ? 'bg-white text-clay-800 shadow-paper' : ''}`}
+                    className="truncate rounded-full px-2 py-2"
+                    aria-pressed={activeScreen.id === screen.id}
+                    style={activeScreen.id === screen.id ? { backgroundColor: accentColor, color: textOnColor(accentColor) } : undefined}
                   >
                     {screen.title}
                   </button>
@@ -237,22 +226,24 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
               </div>
             )}
 
-            <div className="mb-4">
-              <h4 className="text-lg font-bold text-clay-900">{activeScreen.title}</h4>
-              {activeScreen.subtitle && <p className="mt-1 text-xs leading-relaxed text-ink-500">{activeScreen.subtitle}</p>}
-            </div>
+            {(activeScreen.title !== title || activeScreen.subtitle) && (
+              <div className="mb-4">
+                {activeScreen.title !== title && <h4 className="text-xl font-semibold tracking-tight">{activeScreen.title}</h4>}
+                {activeScreen.subtitle && <p className="mt-1 text-sm leading-relaxed opacity-80">{activeScreen.subtitle}</p>}
+              </div>
+            )}
 
             <div className="flex-1 space-y-3">{activeScreen.elements.map(renderElement)}</div>
 
-            {activeScreen.actions.length > 0 && (
-              <div className="mt-5 space-y-2 border-t border-earth-200 pt-4">
-                {activeScreen.actions.map((action) => (
+            {footerActions.length > 0 && (
+              <div className="mt-5 space-y-2">
+                {footerActions.map((action) => (
                   <button
                     key={action.id}
                     type="button"
                     onClick={() => applyAction(action)}
-                    className="w-full rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition-all hover:brightness-110 active:scale-[0.98]"
-                    style={{ backgroundColor: primaryColor, boxShadow: `0 4px 14px ${primaryColor}40` }}
+                    className="w-full rounded-xl px-4 py-2.5 text-sm font-semibold transition-all hover:brightness-110 active:scale-[0.98]"
+                    style={{ backgroundColor: primaryColor, color: primaryTextColor }}
                   >
                     {action.label}
                   </button>
@@ -262,10 +253,8 @@ function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefi
           </div>
         </div>
       </div>
-      <p className="mt-3 text-center text-xs text-ink-400">
-        Interactive preview — tap the buttons inside the phone to try the app
-      </p>
-    </div>
+      <figcaption className="mt-3 text-center text-xs text-ink-500">Interactive browser mockup</figcaption>
+    </figure>
   )
 }
 
@@ -290,8 +279,9 @@ export default function GeneratorModal({
   const createApp = useCreateApp()
   const createBuild = useCreateBuild()
   const build = useBuild(buildId)
+  const failedBuild = build.data?.status === 'FAILED' ? build.data : null
   // Fetch logs only once the build has failed, so error_log is fresh
-  const logs = useBuildLogs(build.data?.status === 'FAILED' ? buildId : null)
+  const logs = useBuildLogs(failedBuild?.id ?? null)
 
   const reset = () => {
     setStep('form')
@@ -344,6 +334,7 @@ export default function GeneratorModal({
       setError('Please paste an API key (at least 10 characters).')
       return
     }
+    setResult(null)
     setStep('generating')
     generate.mutate(
       {
@@ -371,8 +362,31 @@ export default function GeneratorModal({
     )
   }
 
+  const startBuild = (appId: string, version: string, onQueueError?: () => void) => {
+    setError(null)
+    createBuild.mutate(
+      {
+        app_id: appId,
+        user_id: DEFAULT_USER_ID_VALUE,
+        version,
+        provider: provider as 'openai' | 'anthropic' | 'gemini',
+        api_key: apiKey.trim(),
+      },
+      {
+        onSuccess: (newBuild) => {
+          setBuildId(newBuild.id)
+          setStep('build')
+        },
+        onError: (e) => {
+          setError(e.message || 'Could not start the build.')
+          onQueueError?.()
+        },
+      }
+    )
+  }
+
   const handleSaveAndBuild = () => {
-    if (!result?.generated_code) return
+    if (!result?.success || !result.generated_code) return
     setError(null)
     setStep('saving')
     createApp.mutate(
@@ -385,21 +399,7 @@ export default function GeneratorModal({
         user_id: DEFAULT_USER_ID_VALUE,
       },
       {
-        onSuccess: (app) => {
-          createBuild.mutate(
-            { app_id: app.id, user_id: DEFAULT_USER_ID_VALUE, version: '1.0.0' },
-            {
-              onSuccess: (b) => {
-                setBuildId(b.id)
-                setStep('build')
-              },
-              onError: (e) => {
-                setError(e.message || 'Could not start the build.')
-                setStep('review')
-              },
-            }
-          )
-        },
+        onSuccess: (app) => startBuild(app.id, '1.0.0', () => setStep('review')),
         onError: (e) => {
           setError(e.message || 'Could not save the app.')
           setStep('review')
@@ -484,7 +484,7 @@ export default function GeneratorModal({
                   onChange={(e) => setPrompt(e.target.value)}
                   rows={3}
                   maxLength={PROMPT_MAX_LENGTH}
-                  placeholder="e.g. A to-do list app with checkboxes, a notes screen, and a counter on the home page…"
+                  placeholder="e.g. A grocery planner with a weekly shopping list, a quick-add field, and a pantry screen…"
                   className="w-full rounded-xl border border-earth-300 bg-white/70 px-4 py-3 text-sm text-ink-900 placeholder:text-ink-300 focus:outline-none focus:ring-2 focus:ring-clay-400 focus:border-clay-400 transition-shadow resize-none min-h-[88px]"
                 />
                 <div className="mt-1 flex items-center justify-between text-[11px] text-ink-400">
@@ -600,7 +600,7 @@ export default function GeneratorModal({
 
               <AppPreview
                 appName={appName}
-                preview={(result as GenerationResponseWithPreview | null)?.preview ?? null}
+                preview={result.preview}
               />
 
               {/* Raw Dart code stays hidden by default — the visual preview is the star */}
@@ -624,10 +624,10 @@ export default function GeneratorModal({
                     : 'Save app & start build'}
                 </button>
                 <button
-                  onClick={handleClose}
+                  onClick={() => setStep('form')}
                   className="px-5 py-3 rounded-full border-2 border-earth-300 text-ink-500 font-medium hover:bg-earth-100 transition-colors"
                 >
-                  Close
+                  Edit prompt
                 </button>
               </div>
             </div>
@@ -637,7 +637,7 @@ export default function GeneratorModal({
             <div className="space-y-4 animate-fade-in">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="font-display text-lg text-clay-900">Build in progress</p>
+                  <p className="font-display text-lg text-clay-900">APK build</p>
                   <p className="text-xs text-ink-400 mt-0.5">
                     Build #{build.data?.build_number} · {build.data?.version ?? '1.0.0'} · status updates every 5s
                   </p>
@@ -677,12 +677,22 @@ export default function GeneratorModal({
                 </div>
               )}
 
-              {build.data?.status === 'FAILED' && (
+              {failedBuild && (
                 <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 animate-fade-in">
-                  <p className="font-medium mb-1">Build failed</p>
-                  <p className="text-xs whitespace-pre-line font-mono">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
+                    <p className="font-medium">Build failed</p>
+                    <button
+                      type="button"
+                      onClick={() => startBuild(failedBuild.app_id, failedBuild.version)}
+                      disabled={createBuild.isPending}
+                      className="watercolor-btn !px-4 !py-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {createBuild.isPending ? 'Queueing build…' : 'Build again'}
+                    </button>
+                  </div>
+                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs">
                     {logs.data?.error_log || 'No error log available.'}
-                  </p>
+                  </pre>
                 </div>
               )}
 
@@ -693,8 +703,10 @@ export default function GeneratorModal({
               )}
 
               <button
+                type="button"
                 onClick={reset}
-                className="px-5 py-3 rounded-full border-2 border-earth-300 text-ink-500 font-medium hover:bg-earth-100 transition-colors"
+                disabled={createBuild.isPending}
+                className="px-5 py-3 rounded-full border-2 border-earth-300 text-ink-500 font-medium hover:bg-earth-100 transition-colors disabled:opacity-60"
               >
                 Build another app
               </button>

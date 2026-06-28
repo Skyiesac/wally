@@ -1,8 +1,14 @@
 import os
+import re
 import shutil
 from pathlib import Path
 
 from pydantic import BaseModel
+
+from app.validation.validators import normalize_generated_dart
+
+FLUTTER_TEMPLATE_DIR = str(Path(__file__).parent / "templates" / "flutter_template")
+GENERATED_WRAPPER = "\nclass GeneratedWidget extends StatelessWidget {"
 
 
 class ProjectConfig(BaseModel):
@@ -55,13 +61,35 @@ class TemplateManager:
 
     def _inject_generated_code(self, config: ProjectConfig, project_dir: str) -> None:
         """Inject generated widget code."""
-        template_path = Path(project_dir) / "lib" / "generated_app.dart.template"
+        self.write_generated_widget(project_dir, config.generated_code, config.component_name)
+        (Path(project_dir) / "lib" / "generated_app.dart.template").unlink()
+
+    def write_generated_widget(self, project_dir: str, code: str, component_name: str) -> None:
+        template_path = Path(self.template_dir) / "lib" / "generated_app.dart.template"
         content = template_path.read_text()
-        content = content.replace("{{COMPONENT_NAME}}", config.component_name)
-        content = content.replace("{{GENERATED_CODE}}", config.generated_code)
+        content = content.replace("{{COMPONENT_NAME}}", component_name)
+        content = content.replace("{{GENERATED_CODE}}", normalize_generated_dart(code))
         output_path = Path(project_dir) / "lib" / "generated_app.dart"
         output_path.write_text(content)
-        template_path.unlink()
+
+    @staticmethod
+    def update_staged_widget_wrapper(project_dir: str) -> bool:
+        """Remove the forced const from a wrapper staged by an older API image."""
+        path = Path(project_dir) / "lib" / "generated_app.dart"
+        if not path.is_file():
+            return False
+        source, marker, wrapper = path.read_text().rpartition(GENERATED_WRAPPER)
+        if not marker:
+            return False
+        updated, replacements = re.subn(
+            r"(?m)^([ \t]*return )const (?=\w+\(\);[ \t]*$)",
+            r"\1",
+            wrapper,
+            count=1,
+        )
+        if replacements:
+            path.write_text(source + marker + updated)
+        return bool(replacements)
 
     def _inject_manifest(self, config: ProjectConfig, project_dir: str) -> None:
         """Update AndroidManifest.xml and app/build.gradle.kts package references.

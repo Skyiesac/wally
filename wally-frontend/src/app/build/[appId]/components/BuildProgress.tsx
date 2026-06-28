@@ -12,6 +12,26 @@ interface BuildProgressProps {
 }
 
 export function BuildProgress({ build }: BuildProgressProps) {
+  const [elapsed, setElapsed] = useState('')
+  const status = build?.status
+  const queuedAt = build?.queued_at
+
+  useEffect(() => {
+    if (!queuedAt || (status !== 'BUILDING' && status !== 'QUEUED' && status !== 'PENDING')) {
+      setElapsed('')
+      return
+    }
+    const update = () => {
+      const ms = Date.now() - new Date(queuedAt).getTime()
+      const m = Math.floor(ms / 60000)
+      const s = Math.floor((ms % 60000) / 1000)
+      setElapsed(`${m}m ${s}s`)
+    }
+    update()
+    const timer = setInterval(update, 1000)
+    return () => clearInterval(timer)
+  }, [status, queuedAt])
+
   if (!build) {
     return (
       <Card>
@@ -43,20 +63,6 @@ export function BuildProgress({ build }: BuildProgressProps) {
   const currentStepIndex = steps.findIndex((s) => s.id === progressStatus)
   const isActive = (index: number) => index <= currentStepIndex
   const isCurrent = (index: number) => index === currentStepIndex
-
-  const [elapsed, setElapsed] = useState('')
-  useEffect(() => {
-    if (build.status !== 'BUILDING' && build.status !== 'QUEUED' && build.status !== 'PENDING') return
-    const update = () => {
-      const ms = Date.now() - new Date(build.queued_at).getTime()
-      const m = Math.floor(ms / 60000)
-      const s = Math.floor((ms % 60000) / 1000)
-      setElapsed(`${m}m ${s}s`)
-    }
-    update()
-    const timer = setInterval(update, 1000)
-    return () => clearInterval(timer)
-  }, [build.status, build.queued_at])
 
   return (
     <Card variant="bordered">

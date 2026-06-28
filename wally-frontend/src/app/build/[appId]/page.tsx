@@ -31,7 +31,7 @@ export default function BuildPage() {
       const newBuild = await createBuild.mutateAsync({
         app_id: appId,
         user_id: userId,
-        version: '1.0.0',
+        version: build?.version ?? '1.0.0',
       })
       setActiveBuild(newBuild.id)
       setShowLogs(true)
@@ -248,9 +248,10 @@ export default function BuildPage() {
                       <Button
                         variant="secondary"
                         size="sm"
-                        onClick={() => setActiveBuild(null)}
+                        onClick={handleStartBuild}
+                        isLoading={createBuild.isPending}
                       >
-                        Try Again
+                        Build again
                       </Button>
                     </div>
                   </div>

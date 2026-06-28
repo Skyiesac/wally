@@ -5,4 +5,5 @@ backend/*/*/__pycache__/*
 backend/*/*/*/__pycache__/*
 venv/
 .env
+backend/storage/
 venv

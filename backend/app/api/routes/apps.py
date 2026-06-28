@@ -10,7 +10,7 @@ from app.api.schemas import AppResponse, CreateAppRequest, GenerationResponse, R
 from app.build.template_manager import TemplateManager
 from app.database import get_db
 from app.generation.orchestrator import GenerationOrchestrator, GenerationRequest as GenRequest
-from app.models.app_models import App, AppVersion, Build
+from app.models.app_models import App, AppVersion, Build, User
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
 
@@ -18,6 +18,8 @@ router = APIRouter(prefix="/api/apps", tags=["apps"])
 @router.post("", response_model=AppResponse)
 async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
     """Create new app."""
+    if db.get(User, request.user_id) is None:
+        raise HTTPException(status_code=404, detail="User not found")
     app_id = str(uuid.uuid4())
     app = App(
         id=app_id,

@@ -76,6 +76,7 @@
 .watercolor-border::before {
   content: '';
   position: absolute;
+  pointer-events: none;
   inset: -2px;
   border-radius: inherit;
   padding: 2px;

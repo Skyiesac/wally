@@ -1,26 +1,43 @@
+import asyncio
+import logging
 from typing import AsyncGenerator
 
 from anthropic import AsyncAnthropic
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types as genai_types
+from httpx import RequestError
 from openai import AsyncOpenAI
 
 from app.config import settings
 from .base import LLMProvider
+
+logger = logging.getLogger("uvicorn.error")
+GEMINI_DEFAULT_MODELS = {"gemini-3.8-flash", "gemini-flash-latest"}
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
+
+
+class GeminiModelUnavailableError(ValueError):
+    """A user-facing summary of Gemini model availability and response codes."""
 
 
 class OpenAIProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = "gpt-4-turbo-preview",
+        model: str = "gpt-6-luna",
         temperature: float = 0.7,
         max_tokens: int = 2000,
     ):
         self.client = AsyncOpenAI(api_key=api_key)
         self.model = model
         self.temperature = temperature
-        self.max_tokens = max_tokens
+        self.max_tokens = min(max_tokens, 4096) if model.startswith("gpt-4-turbo") else max_tokens
+
+    def _completion_options(self) -> dict:
+        if self.model == "gpt-6-luna":
+            return {"reasoning_effort": "none", "max_completion_tokens": self.max_tokens}
+        return {"temperature": self.temperature, "max_tokens": self.max_tokens}
 
     async def generate(self, prompt: str, system_prompt: str) -> str:
         try:
@@ -30,8 +47,7 @@ class OpenAIProvider(LLMProvider):
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                **self._completion_options(),
             )
             return response.choices[0].message.content or ""
         except Exception as e:
@@ -45,9 +61,8 @@ class OpenAIProvider(LLMProvider):
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt},
                 ],
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
                 stream=True,
+                **self._completion_options(),
             )
             async for chunk in stream:
                 if chunk.choices and chunk.choices[0].delta.content:
@@ -60,7 +75,7 @@ class AnthropicProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = "claude-3-sonnet-20240229",
+        model: str = "claude-sonnet-4-6",
         temperature: float = 0.7,
         max_tokens: int = 2000,
     ):
@@ -110,7 +125,17 @@ class GeminiProvider(LLMProvider):
         # google-generativeai (the old SDK) is end-of-life and returns mangled
         # partial text with Gemini 3 models (see /tmp/wally_raw_output.log —
         # responses cut mid-widget-tree). google-genai is the current SDK.
-        self.client = genai.Client(api_key=api_key)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(
+                retry_options=genai_types.HttpRetryOptions(
+                    attempts=2,
+                    initial_delay=1.0,
+                    max_delay=2.0,
+                    http_status_codes=[503],
+                ),
+            ),
+        )
         self.model = model or settings.GEMINI_MODEL
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -124,15 +149,64 @@ class GeminiProvider(LLMProvider):
         )
 
     async def generate(self, prompt: str, system_prompt: str) -> str:
+        model = self.model
+        config = self._config(system_prompt)
         try:
             response = await self.client.aio.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=self._config(system_prompt),
+                model=model, contents=prompt, config=config,
             )
-            return response.text or ""
-        except Exception as e:
-            raise ValueError(f"Gemini generation failed: {e}") from e
+        except genai_errors.APIError as error:
+            if error.code not in (403, 404, 503) or model not in GEMINI_DEFAULT_MODELS:
+                raise
+            response = await self._generate_with_listed_model(model, error.code, prompt, config)
+        return response.text or ""
+
+    async def _generate_with_listed_model(
+        self,
+        model: str,
+        status: int,
+        prompt: str,
+        config: genai_types.GenerateContentConfig,
+    ) -> genai_types.GenerateContentResponse:
+        primary_failure = f"{model} returned HTTP {status}."
+        try:
+            async with asyncio.timeout(8):
+                catalog = await self.client.aio.models.list()
+                available = {
+                    entry.name.removeprefix("models/")
+                    async for entry in catalog
+                    if entry.name and "generateContent" in (entry.supported_actions or [])
+                }
+        except genai_errors.APIError as error:
+            raise GeminiModelUnavailableError(
+                f"{primary_failure} Google’s model list returned HTTP {error.code}."
+            ) from None
+        except (RequestError, TimeoutError):
+            raise GeminiModelUnavailableError(
+                f"{primary_failure} Wally could not reach Google’s model list."
+            ) from None
+
+        primary_listing = "listed by Google" if model in available else "absent from Google’s model list"
+        failures = [f"{model} (HTTP {status}, {primary_listing})"]
+        fallbacks = [candidate for candidate in GEMINI_FALLBACK_MODELS if candidate in available]
+        for candidate in fallbacks:
+            logger.warning("Gemini %s returned HTTP %s. Trying listed model %s.", model, status, candidate)
+            try:
+                response = await self.client.aio.models.generate_content(
+                    model=candidate, contents=prompt, config=config,
+                )
+            except genai_errors.APIError as error:
+                if error.code not in (403, 404, 503):
+                    raise
+                failures.append(f"{candidate} (HTTP {error.code})")
+                continue
+            self.model = candidate
+            return response
+
+        summary = ", ".join(failures)
+        if not fallbacks:
+            summary += ". Google listed no supported Flash fallback for this key"
+        raise GeminiModelUnavailableError(f"Gemini generation failed on {summary}.")
 
     async def generate_stream(self, prompt: str, system_prompt: str) -> AsyncGenerator[str, None]:
         try:
@@ -148,6 +222,10 @@ class GeminiProvider(LLMProvider):
             raise ValueError(f"Gemini streaming failed: {e}") from e
 
 
+class UnsupportedProviderError(ValueError):
+    pass
+
+
 def get_provider(provider_name: str, api_key: str, **kwargs) -> LLMProvider:
     """Factory function returning provider instance."""
     providers = {
@@ -156,5 +234,5 @@ def get_provider(provider_name: str, api_key: str, **kwargs) -> LLMProvider:
         "gemini": GeminiProvider,
     }
     if provider_name not in providers:
-        raise ValueError(f"Unknown provider: {provider_name}")
+        raise UnsupportedProviderError(f"Unknown provider: {provider_name}")
     return providers[provider_name](api_key, **kwargs)

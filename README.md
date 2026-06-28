@@ -107,36 +107,13 @@ cgroups        - Container resource limits
 ```
 ## Installation
 
-### 1. Clone Repository
+Start the API, PostgreSQL, and Redis from the repository root:
 
 ```bash
-git clone https://github.com/Skyiesac/wally.git
-cd wally
+docker compose up -d
 ```
 
-### 2. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-### 3. Start All Services
-
-```bash
-docker-compose up -d
-```
-
-### 4. Verify Health
-
-```bash
-curl http://localhost:8000/health
-```
-
-```json
-{"status": "ok"}
-```
-
-### 5. Start Frontend
+Install the frontend dependencies,(if run without docker):
 
 ```bash
 cd wally-frontend
@@ -144,6 +121,15 @@ npm install
 npm run dev
 ```
 
+Open Wally and enter your provider API key in the app. [Open Wally](http://localhost:3000)
+
+To compile APKs, start the Flutter worker from the repository root:
+
+```bash
+docker compose --profile apk up -d
+```
+
+The API and worker read the same backend source from the checkout. After changing backend code, restart them with `docker compose --profile apk restart api worker`.
 
 # Contributing
 

@@ -39,7 +39,10 @@ export function useWebSocket(userId: string, enabled = true) {
       return
     }
 
-    const socket = new WebSocket(`${WS_BASE_URL}/ws?user_id=${encodeURIComponent(userId)}`)
+    const address = new URL(WS_BASE_URL ? `${WS_BASE_URL.replace(/\/+$/, '')}/ws` : '/ws', window.location.origin)
+    if (!WS_BASE_URL) address.protocol = address.protocol === 'https:' ? 'wss:' : 'ws:'
+    address.searchParams.set('user_id', userId)
+    const socket = new WebSocket(address)
     ws.current = socket
 
     socket.onmessage = (event) => {

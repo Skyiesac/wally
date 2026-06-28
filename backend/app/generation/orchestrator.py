@@ -1,14 +1,21 @@
+import asyncio
 import json
+import logging
 import re
 from copy import deepcopy
 from typing import AsyncGenerator
 
+from anthropic import APIConnectionError as AnthropicConnectionError
+from anthropic import APITimeoutError as AnthropicTimeoutError
+from httpx import RequestError, TimeoutException
+from openai import APIConnectionError as OpenAIConnectionError
+from openai import APITimeoutError as OpenAITimeoutError
 from pydantic import BaseModel
 
 from app.config import settings
 from app.llm.prompts import FLUTTER_SYSTEM_PROMPT, PREVIEW_SYSTEM_PROMPT
-from app.llm.providers import get_provider
-from app.validation.validators import ValidationResult, validate_dart_code
+from app.llm.providers import GeminiModelUnavailableError, UnsupportedProviderError, get_provider
+from app.validation.validators import ValidationResult, normalize_generated_dart, validate_dart_code
 
 
 class GenerationRequest(BaseModel):
@@ -31,8 +38,25 @@ class GenerationResult(BaseModel):
     provider_used: str
 
 
-ALLOWED_ELEMENT_TYPES = {"text", "stat", "list", "input", "progress", "image", "button"}
+ALLOWED_ELEMENT_TYPES = {"heading", "text", "stat", "list", "input", "progress", "image", "button"}
 ALLOWED_ACTION_EFFECTS = {"navigate", "append", "toggle", "increment", "decrement"}
+PROVIDER_NAMES = {"openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini"}
+logger = logging.getLogger("uvicorn.error")
+PREVIEW_TIMEOUT_SECONDS = 12
+GENERIC_COUNTER_LABELS = {
+    "counter", "tap to count", "tap counter", "tap to interact", "interactions", "increment", "decrement",
+}
+COUNTER_UPDATE_PATTERN = re.compile(
+    r"\b_?(?:count(?:er)?|taps)\s*(?:\+\+|--|[+-]=|=\s*\w+\s*[+-]\s*1\b)"
+)
+COUNTER_TEXT_PATTERN = re.compile(r"""['"](?:counter|tap to count|tap counter|interactions)\b""", re.IGNORECASE)
+PREVIEW_COLORS = {
+    "primary_color": "#6750A4",
+    "accent_color": "#EADDFF",
+    "background_color": "#F7F7FA",
+    "surface_color": "#FFFFFF",
+    "text_color": "#211F28",
+}
 WIDGET_CLASS_START_PATTERN = re.compile(
     r"(?:(?:final|base|sealed|interface|abstract|mixin)\s+)*class\s+\w+(?:<[^>]+>)?\s+extends\s+"
     r"(?:StatelessWidget|StatefulWidget)\b"
@@ -45,18 +69,19 @@ class GenerationOrchestrator:
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
         """Main generation method with refinement loop."""
-        provider = get_provider(
-            request.provider,
-            request.api_key,
-            temperature=request.temperature,
-            max_tokens=request.max_tokens,
-        )
         current_prompt = request.prompt
         attempts = 0
         errors: list[str] = []
-        while attempts < request.max_refinement_attempts:
-            attempts += 1
-            try:
+        validation = None
+        try:
+            provider = get_provider(
+                request.provider,
+                request.api_key,
+                temperature=request.temperature,
+                max_tokens=request.max_tokens,
+            )
+            while attempts < request.max_refinement_attempts:
+                attempts += 1
                 raw_code = await provider.generate(current_prompt, FLUTTER_SYSTEM_PROMPT)
                 cleaned_code = self._clean_code(raw_code)
                 validation = validate_dart_code(cleaned_code)
@@ -96,36 +121,57 @@ class GenerationOrchestrator:
                     f"Generate corrected Flutter code that fixes these issues."
                 )
                 current_prompt = refinement_prompt
-            except Exception as e:
-                errors.append(str(e))
-                break
-        fallback_code = self._fallback_flutter_widget(request.prompt)
-        fallback_validation = validate_dart_code(fallback_code)
-        if fallback_validation.is_valid:
-            fallback_validation.warnings.append(
-                "AI output was incomplete after retries; returned a compact local fallback widget."
-            )
-            return GenerationResult(
-                success=True,
-                generated_code=fallback_code,
-                validation_result=fallback_validation,
-                preview_spec=self._fallback_preview_spec(
-                    request.prompt,
-                    fallback_validation.component_name,
-                ),
-                attempts=attempts,
-                errors=[],
-                provider_used=request.provider,
-            )
+        except Exception as error:
+            errors = [self._provider_error_message(request.provider, error)]
         return GenerationResult(
             success=False,
             generated_code=None,
-            validation_result=fallback_validation,
+            validation_result=validation,
             preview_spec=None,
             attempts=attempts,
-            errors=errors or fallback_validation.errors,
+            errors=errors or ["Generation returned no valid Flutter code."],
             provider_used=request.provider,
         )
+
+    @staticmethod
+    def _provider_error_message(provider: str, error: Exception) -> str:
+        if isinstance(error, UnsupportedProviderError):
+            return "Choose OpenAI, Anthropic, or Gemini as the provider."
+        if isinstance(error, GeminiModelUnavailableError):
+            return str(error)
+
+        name = PROVIDER_NAMES.get(provider, "The AI provider")
+        provider_error = error.__cause__ if type(error) is ValueError and error.__cause__ else error
+        status = getattr(provider_error, "status_code", None) or getattr(provider_error, "code", None)
+        reason = str(provider_error).lower()
+        logger.warning(
+            "%s generation failed (status=%s, error=%s)",
+            name,
+            status if isinstance(status, int) else "unavailable",
+            type(provider_error).__name__,
+        )
+        if status == 401 or "api_key_invalid" in reason or "api key not valid" in reason:
+            return f"{name} rejected the API key. Enter a valid key for {name}."
+        if status == 402 or any(
+            code in reason
+            for code in ("insufficient_quota", "billing_hard_limit_reached", "credit balance is too low")
+        ):
+            return f"{name} reported a billing or quota limit. Check the API project's billing and credits."
+        if status == 404 or "model_not_found" in reason:
+            return f"{name} could not find the configured model or your API key lacks access to it."
+        if status == 403:
+            return f"{name} denied access. Check your API key's permissions for the configured model."
+        if status == 429:
+            return f"{name} rate-limited the request. Wait a moment or check the API project's limits."
+        if status in (502, 503, 504, 529):
+            return f"{name} is temporarily unavailable (HTTP {status}). Try again in a moment or select another provider."
+        if isinstance(provider_error, (OpenAITimeoutError, AnthropicTimeoutError, TimeoutException, TimeoutError)):
+            return f"{name} did not respond in time. Try again."
+        if isinstance(provider_error, (OpenAIConnectionError, AnthropicConnectionError, RequestError)):
+            return f"Wally's backend could not connect to {name}. Check its internet connection."
+        if isinstance(status, int):
+            return f"{name} rejected the generation request (HTTP {status}). Check the backend terminal for details."
+        return f"Wally could not complete the request to {name}. Check the backend terminal for details."
 
     async def generate_stream(self, request: GenerationRequest) -> AsyncGenerator[str, None]:
         """Streaming generation (no refinement)."""
@@ -162,169 +208,24 @@ class GenerationOrchestrator:
         prompt: str,
         generated_code: str,
         component_name: str | None,
-    ) -> dict:
-        """Build the interactive preview plan.
-
-        The preview comes from a second LLM call so the frontend can render an
-        interactive mockup. If that call fails (network, parsing, safety), fall
-        back to a small hand-built spec derived from the prompt/component so the
-        review step ALWAYS has something interactive to show.
-        """
+    ) -> dict | None:
+        """Request a preview plan for the validated Flutter code."""
         preview_prompt = (
-            f"User prompt:\n{prompt}\n\n"
             f"Flutter widget class: {component_name or 'Unknown'}\n\n"
-            f"Generated Flutter code:\n{generated_code[:6000]}\n\n"
+            f"Generated Flutter code:\n{generated_code}\n\n"
+            f"Original user prompt for context:\n{prompt}\n\n"
             f"Return the JSON preview plan now."
         )
         try:
-            raw_preview = await provider.generate(preview_prompt, PREVIEW_SYSTEM_PROMPT)
+            async with asyncio.timeout(PREVIEW_TIMEOUT_SECONDS):
+                raw_preview = await provider.generate(preview_prompt, PREVIEW_SYSTEM_PROMPT)
             parsed = self._parse_json_object(raw_preview)
-            spec = self._sanitize_preview_spec(parsed)
-            if spec:
-                return spec
+            return self._sanitize_preview_spec(parsed, generated_code)
+        except TimeoutError:
+            logger.info("Review preview exceeded %s seconds", PREVIEW_TIMEOUT_SECONDS)
+            return None
         except Exception:
-            pass
-        return self._fallback_preview_spec(prompt, component_name)
-
-    @staticmethod
-    def _fallback_preview_spec(prompt: str, component_name: str | None) -> dict:
-        """Minimal interactive preview when the LLM preview call fails."""
-        title = (
-            component_name.replace("_", " ").strip().title()
-            if component_name
-            else "My App"
-        )[:40]
-        return {
-            "app_name": title,
-            "theme": {"primary_color": "#7c3f2d", "accent_color": "#f0ebe3"},
-            "screens": [
-                {
-                    "id": "home",
-                    "title": title,
-                    "subtitle": (prompt[:100] + ("…" if len(prompt) > 100 else "")),
-                    "elements": [
-                        {
-                            "id": "intro_text",
-                            "type": "text",
-                            "label": "Welcome",
-                            "value": (prompt[:200] + ("…" if len(prompt) > 200 else "")),
-                        },
-                        {"id": "counter", "type": "stat", "label": "Counter", "value": "0"},
-                    ],
-                    "actions": [
-                        {
-                            "id": "tap_counter",
-                            "label": "Tap to count",
-                            "effect": "increment",
-                            "target": "counter",
-                        }
-                    ],
-                }
-            ],
-        }
-
-    @staticmethod
-    def _fallback_flutter_widget(prompt: str) -> str:
-        title = GenerationOrchestrator._dart_string(
-            (prompt.strip().splitlines()[0] if prompt.strip() else "Generated App")[:48]
-        )
-        summary = GenerationOrchestrator._dart_string(
-            (prompt.strip() or "Your generated app is ready.")[:220]
-        )
-        return f"""class GeneratedPromptApp extends StatelessWidget {{
-  const GeneratedPromptApp({{Key? key}}) : super(key: key);
-
-  @override
-  Widget build(BuildContext context) {{
-    int taps = 0;
-    return Scaffold(
-      backgroundColor: const Color(0xFFF7F2EA),
-      appBar: AppBar(
-        title: const Text({title}),
-        backgroundColor: const Color(0xFF5B5A3C),
-        foregroundColor: Colors.white,
-      ),
-      body: StatefulBuilder(
-        builder: (BuildContext context, StateSetter setState) {{
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(16),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.08),
-                          blurRadius: 18,
-                          offset: const Offset(0, 8),
-                        ),
-                      ],
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Generated Preview',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF8A5A44),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          {summary},
-                          style: const TextStyle(
-                            fontSize: 20,
-                            height: 1.3,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFF25211D),
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        Text(
-                          'Interactions: $taps',
-                          style: const TextStyle(
-                            fontSize: 16,
-                            color: Color(0xFF5C5A52),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const Spacer(),
-                  ElevatedButton(
-                    onPressed: () => setState(() => taps++),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF8A5A44),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                    ),
-                    child: const Text('Tap to interact'),
-                  ),
-                ],
-              ),
-            ),
-          );
-        }},
-      ),
-    );
-  }}
-}}"""
-
-    @staticmethod
-    def _dart_string(value: str) -> str:
-        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
-        escaped = escaped.replace("\r", " ").replace("\n", " ")
-        return f"'{escaped}'"
+            return None
 
     @staticmethod
     def _parse_json_object(raw: str) -> dict:
@@ -345,50 +246,74 @@ class GenerationOrchestrator:
         text = re.sub(r"[^a-z0-9_]+", "_", str(value or "").lower()).strip("_")
         return text or fallback
 
-    def _sanitize_preview_spec(self, raw: dict) -> dict | None:
+    def _sanitize_preview_spec(self, raw: dict, generated_code: str) -> dict | None:
         spec = deepcopy(raw)
         theme = spec.get("theme") if isinstance(spec.get("theme"), dict) else {}
         screens = spec.get("screens") if isinstance(spec.get("screens"), list) else []
         clean_screens: list[dict] = []
+        counter_supported = bool(
+            COUNTER_UPDATE_PATTERN.search(generated_code) or COUNTER_TEXT_PATTERN.search(generated_code)
+        )
 
         for screen_index, screen in enumerate(screens[:3]):
             if not isinstance(screen, dict):
                 continue
             screen_id = self._clean_id(screen.get("id"), f"screen_{screen_index + 1}")
+            title = str(screen.get("title") or "Preview")[:50]
+            if not counter_supported and title.strip().casefold() in GENERIC_COUNTER_LABELS:
+                continue
             elements = screen.get("elements") if isinstance(screen.get("elements"), list) else []
             actions = screen.get("actions") if isinstance(screen.get("actions"), list) else []
             clean_elements: list[dict] = []
             clean_actions: list[dict] = []
 
-            for element_index, element in enumerate(elements[:5]):
+            for element_index, element in enumerate(elements[:8]):
                 if not isinstance(element, dict):
                     continue
                 element_type = str(element.get("type") or "text").lower()
                 if element_type not in ALLOWED_ELEMENT_TYPES:
-                    element_type = "text"
+                    continue
+                label = str(element.get("label") or "")[:80]
+                if not counter_supported and label.strip().casefold() in GENERIC_COUNTER_LABELS:
+                    continue
                 items = element.get("items") if isinstance(element.get("items"), list) else []
                 clean_elements.append(
                     {
                         "id": self._clean_id(element.get("id"), f"element_{element_index + 1}"),
                         "type": element_type,
-                        "label": str(element.get("label") or "")[:80],
+                        "label": label,
                         "value": str(element.get("value") or "")[:120],
                         "items": [str(item)[:80] for item in items[:6]],
+                        "action_id": self._clean_id(element.get("action_id"), ""),
                     }
                 )
 
-            for action_index, action in enumerate(actions[:3]):
+            element_types = {element["id"]: element["type"] for element in clean_elements}
+            for action_index, action in enumerate(actions[:4]):
                 if not isinstance(action, dict):
                     continue
-                effect = str(action.get("effect") or "append").lower()
+                effect = str(action.get("effect") or "").lower()
                 if effect not in ALLOWED_ACTION_EFFECTS:
-                    effect = "append"
+                    continue
+                label = str(action.get("label") or "")[:40]
+                if not counter_supported and label.strip().casefold() in GENERIC_COUNTER_LABELS:
+                    continue
+                target = self._clean_id(action.get("target"), "")
+                input_id = self._clean_id(action.get("input_id"), "")
+                target_type = element_types.get(target)
+                if effect == "append" and (target_type != "list" or element_types.get(input_id) != "input"):
+                    continue
+                if effect == "toggle" and target_type not in {"text", "stat"}:
+                    continue
+                if effect in {"increment", "decrement"} and target_type not in {"stat", "progress"}:
+                    continue
                 clean_actions.append(
                     {
                         "id": self._clean_id(action.get("id"), f"action_{action_index + 1}"),
-                        "label": str(action.get("label") or "Action")[:40],
+                        "label": label,
                         "effect": effect,
-                        "target": self._clean_id(action.get("target"), screen_id),
+                        "target": target,
+                        "input_id": input_id,
                     }
                 )
 
@@ -396,7 +321,7 @@ class GenerationOrchestrator:
                 clean_screens.append(
                     {
                         "id": screen_id,
-                        "title": str(screen.get("title") or "Preview")[:50],
+                        "title": title,
                         "subtitle": str(screen.get("subtitle") or "")[:100],
                         "elements": clean_elements,
                         "actions": clean_actions,
@@ -406,12 +331,36 @@ class GenerationOrchestrator:
         if not clean_screens:
             return None
 
+        screen_ids = {screen["id"] for screen in clean_screens}
+        for screen in clean_screens:
+            screen["actions"] = [
+                action for action in screen["actions"]
+                if action["effect"] != "navigate" or action["target"] in screen_ids
+            ]
+            action_ids = {action["id"] for action in screen["actions"]}
+            screen["elements"] = [
+                element for element in screen["elements"]
+                if element["type"] != "button" or element["action_id"] in action_ids
+            ]
+
+        clean_screens = [screen for screen in clean_screens if screen["elements"] or screen["actions"]]
+        if not clean_screens:
+            return None
+
+        colors = {}
+        for key, default in PREVIEW_COLORS.items():
+            candidate = theme.get(key)
+            colors[key] = (
+                candidate
+                if isinstance(candidate, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", candidate)
+                else default
+            )
+        app_name = str(spec.get("app_name") or clean_screens[0]["title"])[:50]
+        if not counter_supported and app_name.strip().casefold() in GENERIC_COUNTER_LABELS:
+            app_name = clean_screens[0]["title"]
         return {
-            "app_name": str(spec.get("app_name") or clean_screens[0]["title"])[:50],
-            "theme": {
-                "primary_color": str(theme.get("primary_color") or "#6750A4")[:16],
-                "accent_color": str(theme.get("accent_color") or "#EADDFF")[:16],
-            },
+            "app_name": app_name,
+            "theme": colors,
             "screens": clean_screens,
         }
 
@@ -440,4 +389,4 @@ class GenerationOrchestrator:
             if "export " in stripped:
                 continue
             cleaned_lines.append(line)
-        return "\n".join(cleaned_lines).strip()
+        return normalize_generated_dart("\n".join(cleaned_lines).strip())

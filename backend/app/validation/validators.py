@@ -21,6 +21,25 @@ COMMENT_OR_STRING_PATTERN = re.compile(
     r"//.*?$|/\*.*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"",
     re.DOTALL | re.MULTILINE,
 )
+DART_NORMALIZATION_PATTERN = re.compile(
+    r"(?<![\w.])(?P<value>[A-Za-z_]\w*)\s*>=\s*(?:'0'|\"0\")\s*&&\s*(?P=value)\s*<=\s*(?:'9'|\"9\")"
+    r"|(?P<slate>\bColors\.slate\b)|'''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\""
+    rf"|{COMMENT_OR_STRING_PATTERN.pattern}",
+    COMMENT_OR_STRING_PATTERN.flags,
+)
+
+
+def normalize_generated_dart(code: str) -> str:
+    """Normalize common invalid Dart idioms in generated source."""
+    def replace(match: re.Match[str]) -> str:
+        if match.group("slate"):
+            return "Colors.blueGrey"
+        value = match.group("value")
+        if value is None:
+            return match.group()
+        return f"({value}.length == 1 && {value}.codeUnitAt(0) >= 48 && {value}.codeUnitAt(0) <= 57)"
+
+    return DART_NORMALIZATION_PATTERN.sub(replace, code)
 
 
 class ValidationResult(BaseModel):

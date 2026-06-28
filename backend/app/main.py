@@ -1,18 +1,38 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.dialects.postgresql import insert
 
-from . import models  # noqa: F401  (registers models on Base.metadata)
 from .api.routes import apps, builds, generation, websocket
 from .config import settings
 from .database import Base, engine
+from .models import User
+from .websocket.manager import relay_build_events
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
-    yield
+    if settings.ENVIRONMENT == "development":
+        with engine.begin() as connection:
+            connection.execute(
+                insert(User)
+                .values(id="user-demo-001", email="demo@wally.invalid")
+                .on_conflict_do_nothing(index_elements=[User.id])
+            )
+    if not settings.use_build_worker:
+        yield
+        return
+
+    relay = asyncio.create_task(relay_build_events())
+    try:
+        yield
+    finally:
+        relay.cancel()
+        with suppress(asyncio.CancelledError):
+            await relay
 
 
 app = FastAPI(title="Backend API", version="1.0.0", lifespan=lifespan)
