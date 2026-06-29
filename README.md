@@ -22,6 +22,12 @@
 7. **Live Updates** — Build status and real-time logs are pushed to the browser through WebSockets.
 
 
+Some basic Generated app screenshots:
+| A | B | C |
+| :---: | :---: | :---: |
+| ![Screen A](https://github.com/user-attachments/assets/0acd2bcf-1c71-482c-aae0-ace31c3f1653) | ![Screen B](https://github.com/user-attachments/assets/3bb5675a-4814-4ee5-802c-865c14c9915c) | ![Screen C](https://github.com/user-attachments/assets/7cd9b1a3-f99d-4bd7-acef-53179733d379) |
+
+
 ## Core Capabilities
 
 | Feature                      | Description                                                              |
