@@ -1,5 +1,6 @@
 import logging
 import re
+import traceback
 from typing import AsyncGenerator
 
 from anthropic import APIConnectionError as AnthropicConnectionError
@@ -115,12 +116,17 @@ class GenerationOrchestrator:
         provider_error = error.__cause__ if type(error) is ValueError and error.__cause__ else error
         status = getattr(provider_error, "status_code", None) or getattr(provider_error, "code", None)
         reason = str(provider_error).lower()
+        frames = traceback.extract_tb(provider_error.__traceback__)
+        origin = f"{frames[-1].filename.rsplit('/', 1)[-1]}:{frames[-1].lineno}" if frames else "unavailable"
         logger.warning(
-            "%s generation failed (status=%s, error=%s)",
+            "%s generation failed (status=%s, error=%s, origin=%s)",
             name,
             status if isinstance(status, int) else "unavailable",
             type(provider_error).__name__,
+            origin,
         )
+        if "api_key_expired" in reason or re.search(r"\b(?:api key (?:(?:has|is) )?expired|expired api key)\b", reason):
+            return f"Your {name} API key has expired. Enter a new key in App settings."
         if status == 401 or "api_key_invalid" in reason or "api key not valid" in reason:
             return f"{name} rejected the API key. Enter a valid key for {name}."
         if status == 402 or any(
@@ -193,8 +199,11 @@ class GenerationOrchestrator:
             stripped = line.lstrip()
             if stripped.startswith("import 'package:flutter/"):
                 continue
-            if stripped.startswith("import 'dart:"):
-                continue
+            if re.match(r"""import\s+['"]dart:""", stripped):
+                # Wally's template provides unprefixed math and async imports.
+                # Keep explicit aliases because the generated widget can use them.
+                if not re.match(r"""import\s+(['"])dart:(?:math|async)\1\s+as\s+\w+\b""", stripped):
+                    continue
             if "export " in stripped:
                 continue
             cleaned_lines.append(line)

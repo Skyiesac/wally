@@ -7,12 +7,13 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 
 Future<void> main(List<String> args) async {
-  final (project, sdk, template) = (args[0], args[1], args[2]);
+  final (project, sdk) = (args[0], args[1]);
   final source = File('$project/.wally-source').readAsStringSync();
   final generated = File('$project/lib/generated_app.dart').readAsStringSync();
-  final start = File(template).readAsStringSync().indexOf('{{GENERATED_CODE}}');
-  // Map only when the actual staged widget contains the browser's exact source.
-  if (start < 0 || !generated.startsWith(source, start)) return;
+  // Staging can insert SDK imports ahead of the generated widget. Map offsets
+  // only if the exact source is present once in the staged file.
+  final start = generated.indexOf(source);
+  if (source.isEmpty || start < 0 || start != generated.lastIndexOf(source)) return;
 
   final contexts = AnalysisContextCollection(
     includedPaths: [project],

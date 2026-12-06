@@ -3,7 +3,7 @@ import re
 import shutil
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.validation.validators import normalize_generated_dart
 
@@ -19,6 +19,7 @@ class ProjectConfig(BaseModel):
     component_name: str
     version: str
     build_number: int
+    project_files: dict[str, str | None] = Field(default_factory=dict)
 
 
 class TemplateManager:
@@ -35,7 +36,27 @@ class TemplateManager:
         self._inject_manifest(config, output_dir)
         self._inject_main_activity(config, output_dir)
         self._create_local_properties(output_dir)
+        self._apply_project_files(config, Path(output_dir))
         return output_dir
+
+    @staticmethod
+    def _apply_project_files(config: ProjectConfig, project: Path) -> None:
+        for name, text in config.project_files.items():
+            path = project / name
+            if not path.resolve().is_relative_to(project.resolve()):
+                raise ValueError("Invalid project file path")
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                if name == "pubspec.yaml":
+                    text = re.sub(
+                        r"(?m)^version:[^\n]*",
+                        lambda _: f"version: {config.version}+{config.build_number}",
+                        text,
+                        count=1,
+                    )
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
 
     def _inject_pubspec(self, config: ProjectConfig, project_dir: str) -> None:
         """Update pubspec.yaml with app details."""
@@ -65,12 +86,17 @@ class TemplateManager:
         (Path(project_dir) / "lib" / "generated_app.dart.template").unlink()
 
     def write_generated_widget(self, project_dir: str, code: str, component_name: str) -> None:
+        output_path = Path(project_dir) / "lib" / "generated_app.dart"
+        output_path.write_text(self.generated_widget_source(code, component_name))
+
+    def generated_widget_source(self, code: str, component_name: str) -> str:
         template_path = Path(self.template_dir) / "lib" / "generated_app.dart.template"
         content = template_path.read_text()
+        # Older generation output can reference math after its alias was removed.
+        if re.search(r"\bmath\s*\.", code) and not re.search(r"(?m)^\s*import\b[^\n;]*\bas\s+math\b", code):
+            content = content.replace("import 'dart:math';", "import 'dart:math';\nimport 'dart:math' as math;", 1)
         content = content.replace("{{COMPONENT_NAME}}", component_name)
-        content = content.replace("{{GENERATED_CODE}}", normalize_generated_dart(code))
-        output_path = Path(project_dir) / "lib" / "generated_app.dart"
-        output_path.write_text(content)
+        return content.replace("{{GENERATED_CODE}}", normalize_generated_dart(code))
 
     @staticmethod
     def update_staged_widget_wrapper(project_dir: str) -> bool:
@@ -152,4 +178,4 @@ flutter.versionCode=1
         # Java/Kotlin package segments must not start with a digit (UUIDs often do).
         if clean_id and clean_id[0].isdigit():
             clean_id = f"app_{clean_id}"
-        return f"com.oggy.generated.{clean_id}"
+        return f"com.wally.generated.{clean_id}"

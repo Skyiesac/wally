@@ -1,11 +1,30 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import HeroArt from '@/components/ui/HeroArt'
 import GeneratorModal from '@/components/generator/GeneratorModal'
+import { useApps } from '@/lib/api/hooks'
 
 export default function Home() {
   const [generatorOpen, setGeneratorOpen] = useState(false)
+  const [appId, setAppId] = useState<string>()
+  const apps = useApps(process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001')
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get('app')
+    if (id) {
+      setAppId(id)
+      setGeneratorOpen(true)
+    }
+  }, [])
+
+  function selectApp(id?: string) {
+    setAppId(id)
+    const url = new URL(window.location.href)
+    if (id) url.searchParams.set('app', id)
+    else url.searchParams.delete('app')
+    window.history.replaceState(null, '', url)
+  }
   const steps = [
     {
       n: '01',
@@ -32,12 +51,26 @@ export default function Home() {
           <a href="#how" className="hover:text-clay-700 transition-colors">How it works</a>
           <a href="#features" className="hover:text-clay-700 transition-colors">Features</a>
         </div>
-        <button
-          onClick={() => setGeneratorOpen(true)}
-          className="watercolor-btn !py-2 !px-5 text-sm"
-        >
-          Get Started
-        </button>
+        <div className="flex items-center gap-3">
+          {!!apps.data?.length && (
+            <details className="relative text-sm">
+              <summary className="cursor-pointer rounded-lg px-2 py-2 font-medium text-clay-900">My apps</summary>
+              <ul className="absolute right-0 z-20 max-h-72 w-56 overflow-auto rounded-xl border border-earth-200 bg-white p-2 shadow-paper">
+                {apps.data.map((app) => (
+                  <li key={app.id}>
+                    <button type="button" onClick={() => { selectApp(app.id); setGeneratorOpen(true) }}
+                      className="w-full truncate rounded-lg px-2 py-2 text-left text-clay-900 hover:bg-earth-100">
+                      {app.name}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          <button onClick={() => setGeneratorOpen(true)} className="watercolor-btn !py-2 !px-5 text-sm">
+            Get Started
+          </button>
+        </div>
       </nav>
 
       <section className="max-w-6xl mx-auto px-6 pt-10 pb-24 grid lg:grid-cols-2 gap-14 lg:gap-16 items-center">
@@ -95,7 +128,8 @@ export default function Home() {
         Wally · made with watercolor &amp; code
       </footer>
 
-      <GeneratorModal open={generatorOpen} onClose={() => setGeneratorOpen(false)} />
+      <GeneratorModal open={generatorOpen} initialAppId={appId} onAppOpen={selectApp}
+        onClose={() => { setGeneratorOpen(false); selectApp() }} />
     </main>
   )
 }

@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.build.template_manager import ProjectConfig
-from app.models.app_models import App, Build
+from app.models.app_models import App, AppVersion, Build
 from app.validation.validators import validate_dart_code
 
 
@@ -40,8 +40,18 @@ class ProjectSource(BaseModel):
     apk_entries: list[str] | None = None
 
 
-def app_project_config(db: Session, app: App, version: str) -> ProjectConfig:
-    component_name = validate_dart_code(app.generated_code).component_name
+def latest_app_version(db: Session, app_id: str) -> AppVersion | None:
+    return db.scalar(select(AppVersion).where(AppVersion.app_id == app_id)
+                     .order_by(AppVersion.version_number.desc()).limit(1))
+
+
+def app_project_config(
+    db: Session, app: App, version: str, revision: AppVersion | None = None,
+) -> ProjectConfig:
+    revision = revision or latest_app_version(db, app.id)
+    source = revision.generated_code if revision else app.generated_code
+    project_files = (revision.generation_metadata or {}).get("project_files", {}) if revision else {}
+    component_name = validate_dart_code(source).component_name
     if component_name is None:
         raise ValueError("Generated code has no widget class")
     last_build = db.scalar(select(func.max(Build.build_number)).where(Build.app_id == app.id))
@@ -49,10 +59,11 @@ def app_project_config(db: Session, app: App, version: str) -> ProjectConfig:
         app_name=app.name,
         package_name=app.package_name,
         description=app.description or "",
-        generated_code=app.generated_code,
+        generated_code=source,
         component_name=component_name,
         version=version,
         build_number=(last_build or 0) + 1,
+        project_files=project_files,
     )
 
 

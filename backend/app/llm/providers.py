@@ -140,25 +140,55 @@ class GeminiProvider(LLMProvider):
         self.temperature = temperature
         self.max_tokens = max_tokens
 
-    def _config(self, system_prompt: str) -> genai_types.GenerateContentConfig:
+    def _thinking_level(self, model: str) -> genai_types.ThinkingLevel | None:
+        # Project edits pass temperature=0.1; Gemini 3 models default to deep
+        # thinking that can exceed edit timeouts on multi-hundred-line files.
+        if self.temperature <= 0.2 and (model.startswith("gemini-3") or model in GEMINI_DEFAULT_MODELS):
+            return genai_types.ThinkingLevel.LOW
+        return None
+
+    def _config(
+        self,
+        system_prompt: str,
+        *,
+        thinking_level: genai_types.ThinkingLevel | None = None,
+    ) -> genai_types.GenerateContentConfig:
+        thinking = genai_types.ThinkingConfig(thinking_level=thinking_level) if thinking_level else None
         return genai_types.GenerateContentConfig(
             system_instruction=system_prompt,
             temperature=self.temperature,
             max_output_tokens=self.max_tokens,
             response_mime_type="text/plain",
+            thinking_config=thinking,
         )
 
-    async def generate(self, prompt: str, system_prompt: str) -> str:
-        model = self.model
-        config = self._config(system_prompt)
+    async def _generate_content(
+        self,
+        model: str,
+        prompt: str,
+        system_prompt: str,
+    ) -> genai_types.GenerateContentResponse:
+        thinking_level = self._thinking_level(model)
+        config = self._config(system_prompt, thinking_level=thinking_level)
         try:
-            response = await self.client.aio.models.generate_content(
+            return await self.client.aio.models.generate_content(
                 model=model, contents=prompt, config=config,
             )
         except genai_errors.APIError as error:
+            if thinking_level is not None and error.code == 400 and "thinking" in str(error).lower():
+                return await self.client.aio.models.generate_content(
+                    model=model, contents=prompt, config=self._config(system_prompt),
+                )
+            raise
+
+    async def generate(self, prompt: str, system_prompt: str) -> str:
+        model = self.model
+        try:
+            response = await self._generate_content(model, prompt, system_prompt)
+        except genai_errors.APIError as error:
             if error.code not in (403, 404, 503) or model not in GEMINI_DEFAULT_MODELS:
                 raise
-            response = await self._generate_with_listed_model(model, error.code, prompt, config)
+            response = await self._generate_with_listed_model(model, error.code, prompt, system_prompt)
         return response.text or ""
 
     async def _generate_with_listed_model(
@@ -166,7 +196,7 @@ class GeminiProvider(LLMProvider):
         model: str,
         status: int,
         prompt: str,
-        config: genai_types.GenerateContentConfig,
+        system_prompt: str,
     ) -> genai_types.GenerateContentResponse:
         primary_failure = f"{model} returned HTTP {status}."
         try:
@@ -192,9 +222,7 @@ class GeminiProvider(LLMProvider):
         for candidate in fallbacks:
             logger.warning("Gemini %s returned HTTP %s. Trying listed model %s.", model, status, candidate)
             try:
-                response = await self.client.aio.models.generate_content(
-                    model=candidate, contents=prompt, config=config,
-                )
+                response = await self._generate_content(candidate, prompt, system_prompt)
             except genai_errors.APIError as error:
                 if error.code not in (403, 404, 503):
                     raise

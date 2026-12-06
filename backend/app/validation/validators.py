@@ -51,11 +51,14 @@ class ValidationResult(BaseModel):
 
 
 class DartCodeValidator:
+    def check_project_source(self, code: str) -> list[str]:
+        """Validate a project file without requiring it to define a widget."""
+        return self._check_forbidden_imports(code) + self._check_forbidden_patterns(code)
+
     def validate(self, code: str) -> ValidationResult:
         errors: list[str] = []
         warnings: list[str] = []
-        errors.extend(self._check_forbidden_imports(code))
-        errors.extend(self._check_forbidden_patterns(code))
+        errors.extend(self.check_project_source(code))
         errors.extend(self._check_required_patterns(code))
         errors.extend(self._check_structure(code))
         # @override is optional in Dart; warn (not fail) when build exists but

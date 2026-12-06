@@ -6,10 +6,11 @@ import uuid
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import FileResponse
 from kombu.exceptions import OperationalError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.schemas import BuildRequest, BuildResponse
-from app.build.project_source import ProjectSource, app_project_config, project_source_key
+from app.build.project_source import ProjectSource, app_project_config, latest_app_version, project_source_key
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.config import settings
 from app.database import get_db
@@ -27,7 +28,7 @@ async def create_build(
     db: Session = Depends(get_db),
 ):
     """Trigger APK build."""
-    app = db.query(App).filter(App.id == request.app_id).first()
+    app = db.scalar(select(App).where(App.id == request.app_id).with_for_update())
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
     user = db.get(User, request.user_id)
@@ -37,8 +38,11 @@ async def create_build(
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
+    revision = latest_app_version(db, app.id)
+    if request.project_version_id and (revision is None or revision.id != request.project_version_id):
+        raise HTTPException(status_code=409, detail="The project changed. Review the latest version before building.")
     try:
-        config = app_project_config(db, app, request.version)
+        config = app_project_config(db, app, request.version, revision)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -55,6 +59,8 @@ async def create_build(
     project_dir = f"/tmp/builds/{build_id}"
     template_manager = TemplateManager(FLUTTER_TEMPLATE_DIR)
     template_manager.prepare_project(config, project_dir)
+    if revision and config.project_files:
+        (Path(project_dir) / ".wally-versioned-project").touch()
 
     build.status = BuildStatus.QUEUED
     if enforce_build_credits:

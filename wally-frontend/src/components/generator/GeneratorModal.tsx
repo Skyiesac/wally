@@ -1,13 +1,13 @@
 'use client'
 
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Textarea } from '@/components/ui/Textarea'
-import { APIError, apiClient } from '@/lib/api/client'
+import { apiClient } from '@/lib/api/client'
 import { useBuild, useBuildLogs, useCreateApp, useCreateBuild, useGenerateCode } from '@/lib/api/hooks'
-import type { LLMProvider, PreviewTextRange } from '@/lib/api/types'
+import type { LLMProvider, PreviewTextRange, WorkspaceEditRequest } from '@/lib/api/types'
 import { BUILD_STATUS_COLORS, BUILD_STATUS_LABELS, LLM_PROVIDERS } from '@/lib/constants'
 import { FlutterPreview, useFlutterPreview } from './FlutterPreview'
 import { ProjectSourceView } from './ProjectSourceView'
@@ -21,7 +21,6 @@ const DEFAULT_CHAT_WIDTH = 35
 const MIN_CHAT_WIDTH = 30
 const MAX_CHAT_WIDTH = 60
 
-type SavedVersion = { appId: string; source: string; previewId?: string; previewSource?: string }
 type ChatMessage = { prompt: string; status: 'pending' | 'success' | 'error'; reply: string }
 
 const tabClass = (active: boolean) =>
@@ -50,30 +49,39 @@ function BuilderIcon({ name, className = 'h-4 w-4' }: { name: keyof typeof iconP
   )
 }
 
-export default function GeneratorModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  return open ? <BuilderWorkspace onClose={onClose} /> : null
+type BuilderProps = { onClose: () => void; initialAppId?: string; onAppOpen?: (id: string) => void }
+
+export default function GeneratorModal({ open, ...props }: BuilderProps & { open: boolean }) {
+  return open ? <BuilderWorkspace {...props} /> : null
 }
 
-function BuilderWorkspace({ onClose }: { onClose: () => void }) {
+function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   const [appName, setAppName] = useState('')
   const [provider, setProvider] = useState<LLMProvider>('openai')
   const [apiKey, setApiKey] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [prompt, setPrompt] = useState('')
-  const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [version, setVersion] = useState<SavedVersion>()
+  const [initialMessage, setInitialMessage] = useState<ChatMessage>()
+  const [appId, setAppId] = useState(initialAppId)
+  const [displayedId, setDisplayedId] = useState<string>()
+  const [failedPreview, setFailedPreview] = useState<string>()
+  const [previewAttempts, setPreviewAttempts] = useState<Record<string, number>>({})
+  const [submittingAction, setSubmitting] = useState(false)
+  const [restoreId, setRestoreId] = useState('')
+  const [versionsOpen, setVersionsOpen] = useState(false)
   const [tab, setTab] = useState<'Preview' | 'Code'>('Preview')
   const [mobilePanel, setMobilePanel] = useState<'Chat' | 'Workspace'>('Chat')
   const [chatWidth, setChatWidth] = useState(DEFAULT_CHAT_WIDTH)
   const [resizing, setResizing] = useState(false)
-  const [previewProgress, setPreviewProgress] = useState<string>()
-  const [previewError, setPreviewError] = useState<Error>()
   const [actionError, setActionError] = useState<string>()
-  const [publishing, setPublishing] = useState(false)
   const [editingText, setEditingText] = useState(false)
-  const [savingText, setSavingText] = useState(false)
   const [textEdits, setTextEdits] = useState<Record<number, PreviewTextEdit>>({})
-  const [apk, setApk] = useState<{ id: string; source: string }>()
+  const [apk, setApk] = useState<{ id: string; revisionId: string }>()
+  const mounted = useRef(false)
+  const submitting = useRef(false)
+  const requestedPreview = useRef<string>()
+  const currentRoute = useRef('')
+  const initialCredentials = useRef<{provider: LLMProvider; api_key: string}>()
   const conversation = useRef<HTMLDivElement>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
@@ -84,21 +92,46 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
   const generate = useGenerateCode()
   const createApp = useCreateApp()
   const createBuild = useCreateBuild()
-  const preview = useFlutterPreview(version?.previewId)
+  const workspace = useQuery({
+    queryKey: ['app-workspace', appId],
+    queryFn: () => apiClient.getAppWorkspace(appId!),
+    enabled: !!appId,
+    refetchInterval: (query) => query.state.data?.active ? 2000 : false,
+    refetchOnWindowFocus: true,
+  })
+  const info = workspace.data
+  const active = info?.active
+  const version = info && { appId: info.id, id: info.version_id, source: info.source, previewId: info.preview_id }
+  const preview = useFlutterPreview(version?.previewId ?? undefined)
+  const currentPreview = useFlutterPreview(displayedId)
+  const updatingFrame = !!displayedId && !!version?.previewId && displayedId !== version.previewId
+  const messages = useMemo<ChatMessage[]>(() => info ? [
+    { prompt: info.original_prompt, status: 'success', reply: 'Your app was created.' },
+    ...info.history.map((entry): ChatMessage => ({
+      prompt: entry.prompt,
+      status: entry.status === 'queued' || entry.status === 'working' ? 'pending' : entry.status,
+      reply: workspace.isError && entry.id === active?.id ? 'Reconnecting to check this request…' : entry.reply,
+    })),
+  ] : initialMessage ? [initialMessage] : [], [info?.original_prompt, info?.history, initialMessage, workspace.isError, active?.id])
   const build = useBuild(apk?.id ?? null)
   const buildStatus = build.data?.status
   const logs = useBuildLogs(buildStatus === 'FAILED' ? apk?.id ?? null : null)
 
-  const sending = messages.at(-1)?.status === 'pending'
-  const busy = sending || publishing || savingText || createBuild.isPending
+  const busy = submittingAction || !!active || createBuild.isPending
+  const savingText = active?.action === 'text'
   const building = !!apk && (!buildStatus ? !build.error : ['PENDING', 'QUEUED', 'BUILDING'].includes(buildStatus))
-  const editedSource = version?.previewSource
-    ? applyPreviewTextEdits(version.previewSource, Object.values(textEdits))
+  const editedSource = version?.source
+    ? applyPreviewTextEdits(version.source, Object.values(textEdits))
     : version?.source
   const unsavedText = editedSource !== version?.source
-  const canSend = !busy && !editingText && !unsavedText
-  const name = appName.trim() || 'My Wally App'
+  const canSend = !busy && !editingText && !unsavedText && (!appId || !!version)
+  const name = info?.name || appName.trim() || 'My Wally App'
   const credentials = { provider, api_key: apiKey.trim() }
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -115,8 +148,8 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const panel = conversation.current
-    if (panel) panel.scrollTop = settingsOpen ? 0 : panel.scrollHeight
-  }, [messages, mobilePanel, settingsOpen])
+    if (panel) panel.scrollTop = settingsOpen || versionsOpen ? 0 : panel.scrollHeight
+  }, [messages, mobilePanel, settingsOpen, versionsOpen])
 
   useEffect(() => {
     const input = promptRef.current
@@ -125,12 +158,6 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
     input.style.height = `${Math.max(PROMPT_MIN_HEIGHT, Math.min(PROMPT_MAX_HEIGHT, input.scrollHeight))}px`
     input.style.overflowY = input.scrollHeight > PROMPT_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [prompt])
-
-  function updateReply(status: ChatMessage['status'], reply: string) {
-    setMessages((history) => history.map((message, index) =>
-      index === history.length - 1 ? { ...message, status, reply } : message,
-    ))
-  }
 
   function resizeChat(width: number) {
     setChatWidth(Math.max(MIN_CHAT_WIDTH, Math.min(MAX_CHAT_WIDTH, Math.round(width))))
@@ -142,56 +169,52 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
     setResizing(false)
   }
 
-  async function preparePreview(source: string) {
-    setPreviewProgress('Preparing Flutter preview…')
+  async function queueProjectAction(
+    request: Omit<WorkspaceEditRequest, 'id' | 'base_version_id'>,
+    baseVersionId = version?.id,
+    targetAppId = version?.appId,
+  ) {
+    if (!targetAppId || !baseVersionId || submitting.current) return false
+    submitting.current = true
+    setSubmitting(true)
+    setActionError(undefined)
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
     try {
-      const { id } = await apiClient.createPreview({ app_name: name, generated_code: source, ...credentials })
-      let status = await apiClient.getPreview(id)
-      while (status.status === 'pending') {
-        setPreviewProgress(status.message || 'Preparing Flutter preview…')
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-        status = await apiClient.getPreview(id)
-      }
-      queryClient.setQueryData(['flutter-preview', id], status)
-      return { id, status, source: status.generated_code ?? source }
+      await apiClient.submitWorkspaceEdit(targetAppId, { ...request, id, base_version_id: baseVersionId })
+      return true
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Wally couldn’t start this request.')
+      return false
     } finally {
-      setPreviewProgress(undefined)
+      await queryClient.invalidateQueries({ queryKey: ['app-workspace', targetAppId] })
+      submitting.current = false
+      setSubmitting(false)
     }
   }
 
-  async function publishPreview(base: SavedVersion, source: string, request: string, requirePreview: boolean) {
-    setPublishing(true)
-    try {
-      const rendered = await preparePreview(source)
-      if (requirePreview && rendered.status.status !== 'ready') {
-        throw new Error('Wally couldn’t preview this change. Try asking for a smaller change.')
-      }
-      if (rendered.source !== base.source) {
-        await apiClient.saveAppSource(base.appId, {
-          base_source: base.source,
-          generated_code: rendered.source,
-          prompt: request,
-        })
-      }
-      setTextEdits({})
-      setPreviewError(undefined)
-      setVersion({
-        appId: base.appId,
-        source: rendered.source,
-        previewId: rendered.id,
-        previewSource: rendered.source,
-      })
-    } finally {
-      setPublishing(false)
-    }
-  }
+  useEffect(() => {
+    if (!version || version.previewId || active || info?.preview_failed || submitting.current ||
+        requestedPreview.current === version.id) return
+    requestedPreview.current = version.id
+    void queueProjectAction({
+      action: 'preview',
+      ...(initialCredentials.current ?? {}),
+    }, version.id, version.appId)
+    initialCredentials.current = undefined
+  }, [version?.id, version?.previewId, active, info?.preview_failed])
+
+  useEffect(() => {
+    setTextEdits({})
+    setEditingText(false)
+  }, [version?.id])
 
   async function sendPrompt() {
-    if (!canSend) return
     const request = prompt.trim()
-    if (!request) return
+    if (!request || !canSend || submitting.current) return
     setActionError(undefined)
-    if (!version && request.length < 10) {
+    if (!appId && request.length < 10) {
       setActionError('Describe your app in at least 10 characters.')
       return
     }
@@ -200,61 +223,45 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
       setActionError('Enter an API key to continue.')
       return
     }
-
     setPrompt('')
     setSettingsOpen(false)
-    setMessages((history) => [...history, {
-      prompt: request,
-      status: 'pending',
-      reply: version ? 'Working on your change…' : 'Generating your app…',
-    }])
 
-    try {
-      const result = version
-        ? await apiClient.refineApp(version.appId, { refinement_prompt: request, save: false, ...credentials })
-        : await generate.mutateAsync({ prompt: request, user_id: USER_ID, ...credentials })
-      if (!result.success || !result.generated_code) {
-        throw new Error(result.errors.join('\n') || 'Wally couldn’t generate this version. Try rephrasing your request.')
+    if (version) {
+      if (!await queueProjectAction({ action: 'edit', prompt: request, ...credentials })) {
+        setPrompt(request)
       }
-
-      if (version) {
-        updateReply('pending', 'Checking the updated Flutter app…')
-        if (result.generated_code !== version.source || preview.data?.status !== 'ready') {
-          await publishPreview(version, result.generated_code, request, true)
-        }
-        updateReply('success', 'Your app is ready to review.')
-      } else {
-        const app = await createApp.mutateAsync({
-          name,
-          description: '',
-          prompt: request,
-          generated_code: result.generated_code,
-          component_name: result.validation?.component_name ?? '',
-          user_id: USER_ID,
-        })
-        const initial = { appId: app.id, source: result.generated_code }
-        setVersion(initial)
-        setMobilePanel('Workspace')
-        updateReply('pending', 'App created. Preparing the preview…')
-        try {
-          await publishPreview(initial, initial.source, 'Repair generated source for preview', false)
-        } catch (error) {
-          setPreviewError(error instanceof Error ? error : new Error('Wally couldn’t prepare the preview.'))
-        }
-        updateReply('success', 'Your app was created.')
-      }
-    } catch (error) {
-      updateReply('error', error instanceof Error ? error.message : 'Wally couldn’t complete this request.')
+      return
     }
-  }
 
-  async function retryPreview() {
-    if (!version || busy || editingText || unsavedText) return
-    setPreviewError(undefined)
+    submitting.current = true
+    setSubmitting(true)
+    setInitialMessage({ prompt: request, status: 'pending', reply: 'Generating your app…' })
     try {
-      await publishPreview(version, version.source, 'Repair generated source for preview', false)
+      const result = await generate.mutateAsync({ prompt: request, user_id: USER_ID, ...credentials })
+      if (!result.success || !result.generated_code) {
+        throw new Error(result.errors.join('\n') || 'Wally couldn’t generate this app. Try rephrasing your request.')
+      }
+      const app = await createApp.mutateAsync({
+        name,
+        description: '',
+        prompt: request,
+        generated_code: result.generated_code,
+        component_name: result.validation?.component_name ?? '',
+        user_id: USER_ID,
+      })
+      if (!mounted.current) return
+      initialCredentials.current = credentials
+      setAppId(app.id)
+      onAppOpen?.(app.id)
+      setMobilePanel('Workspace')
     } catch (error) {
-      setPreviewError(error instanceof Error ? error : new Error('Wally couldn’t prepare the preview.'))
+      setInitialMessage({
+        prompt: request, status: 'error',
+        reply: error instanceof Error ? error.message : 'Wally couldn’t complete this request.',
+      })
+    } finally {
+      submitting.current = false
+      setSubmitting(false)
     }
   }
 
@@ -264,20 +271,7 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
 
   async function saveText() {
     if (!version || !editedSource || !unsavedText || busy || editingText) return
-    setSavingText(true)
-    setActionError(undefined)
-    try {
-      await apiClient.saveAppSource(version.appId, {
-        base_source: version.source,
-        generated_code: editedSource,
-        prompt: 'Edit preview text',
-      })
-      setVersion({ ...version, source: editedSource })
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Wally couldn’t save the text changes.')
-    } finally {
-      setSavingText(false)
-    }
+    await queueProjectAction({ action: 'text', source: editedSource })
   }
 
   async function startBuild() {
@@ -288,15 +282,17 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
         app_id: version.appId,
         user_id: USER_ID,
         version: '1.0.0',
+        project_version_id: version.id,
         ...credentials,
       })
-      setApk({ id: result.id, source: version.source })
+      setApk({ id: result.id, revisionId: version.id })
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Wally couldn’t start the APK build.')
+      await workspace.refetch()
     }
   }
 
-  if (!messages.length) {
+  if (!appId && !initialMessage) {
     return (
       <div
         className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
@@ -507,13 +503,41 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
                 className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#754626] hover:bg-[#f4e3d1]">
                 <BuilderIcon name="edit" />
               </button>
+              {!!info?.versions.length && (
+                <button type="button" aria-expanded={versionsOpen} onClick={() => setVersionsOpen(!versionsOpen)}
+                  className="rounded-lg px-2 py-1 text-xs font-medium text-clay-800 hover:bg-[#f4e3d1]">
+                  Versions
+                </button>
+              )}
               <span className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#f3dfcb] px-2.5 py-1 text-xs font-semibold text-[#624020]">
                 <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#a46230]" />
-                {buildStatus === 'SUCCESS' && apk?.source === version?.source ? 'Built' : 'Draft'}
+                {buildStatus === 'SUCCESS' && apk?.revisionId === version?.id ? 'Built' : 'Draft'}
               </span>
             </header>
 
             <div ref={conversation} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-5">
+              {versionsOpen && info && (
+                <div className="mb-4 flex flex-wrap items-end gap-2 rounded-xl border border-[#ead3bd] p-3">
+                  <label className="min-w-0 flex-1 text-xs font-medium text-clay-900">
+                    Project version
+                    <select value={restoreId || info.version_id} onChange={(event) => setRestoreId(event.target.value)}
+                      className="mt-1 block w-full rounded-lg border border-[#ead3bd] bg-white p-2">
+                      {info.versions.map((entry) => (
+                        <option key={entry.id} value={entry.id}>
+                          {entry.number} · {entry.id === info.version_id ? 'Current' : entry.prompt}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button type="button" disabled={!canSend || !restoreId || restoreId === info.version_id}
+                    onClick={async () => {
+                      if (await queueProjectAction({ action: 'restore', version_id: restoreId })) setVersionsOpen(false)
+                    }}
+                    className="rounded-lg bg-[#804925] px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                    Restore
+                  </button>
+                </div>
+              )}
               {settingsOpen && (
                 <div className="mb-5 space-y-3 rounded-xl border border-[#ead3bd] bg-[#fffaf4] p-4">
                   <Input label="App name" value={appName} onChange={(event) => setAppName(event.target.value)}
@@ -636,7 +660,7 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {unsavedText && (
-                  <button type="button" onClick={saveText} disabled={busy || editingText}
+                  <button type="button" onClick={saveText} disabled={busy || editingText || updatingFrame}
                     className="rounded-xl border border-[#dec2a9] bg-[#fffaf4] px-3 py-2 text-sm font-medium text-clay-900 hover:bg-white disabled:opacity-50">
                     {savingText ? 'Saving…' : 'Save text edits'}
                   </button>
@@ -662,7 +686,7 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
             {apk && (
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#edd9c7] bg-[#fffaf4] px-4 py-2 text-sm">
                 <span className="font-medium text-clay-900">
-                  {apk.source === version?.source ? 'APK build' : 'APK for an earlier version'}
+                  {apk.revisionId === version?.id ? 'APK build' : 'APK for an earlier version'}
                 </span>
                 <span role="status" className={`rounded-full px-2 py-0.5 text-xs ${BUILD_STATUS_COLORS[buildStatus ?? 'QUEUED']}`}>
                   {build.error ? 'Status unavailable' : BUILD_STATUS_LABELS[buildStatus ?? 'QUEUED']}
@@ -679,25 +703,56 @@ function BuilderWorkspace({ onClose }: { onClose: () => void }) {
             )}
 
             <div className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden bg-[radial-gradient(ellipse_at_48%_30%,#fff8ef_5%,#faeddf_72%,#f7e5d4_100%)] before:pointer-events-none before:absolute before:-bottom-[24%] before:-left-[16%] before:-z-10 before:h-[48%] before:w-[85%] before:rotate-[16deg] before:rounded-[50%] before:bg-[#efd7c1] after:pointer-events-none after:absolute after:-bottom-[25%] after:-right-[28%] after:-z-10 after:h-[55%] after:w-[94%] after:-rotate-[18deg] after:rounded-[50%] after:bg-[#efd7c1]/70">
-              {tab === 'Preview' && (publishing || sending) && (
-                <p role="status" className="grid min-h-0 flex-1 place-items-center px-6 text-center text-sm text-clay-800">
-                  {previewProgress || (version ? 'Preparing your update…' : 'Generating your app…')}
+              {tab === 'Preview' && (busy || updatingFrame) && (
+                <p role="status" className="pointer-events-none absolute right-3 top-2 z-10 rounded-full border border-[#ead3bd] bg-[#fff8ef] px-3 py-1 text-xs text-clay-800 shadow-sm">
+                  {updatingFrame ? 'Opening updated preview…' : workspace.isError && active
+                    ? 'Reconnecting to check this request…' : active?.reply || 'Preparing your app…'}
                 </p>
               )}
-              <div hidden={tab !== 'Preview' || publishing || !!sending}
-                className={`min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
-                {version ? (
-                  <FlutterPreview preview={preview} submissionError={previewError?.message} deviceFrame
-                    onRetry={previewError instanceof APIError && previewError.status === 422 ? undefined : retryPreview}
-                    onTextChange={savingText ? undefined : changePreviewText} onEditingChange={setEditingText} />
-                ) : (
-                  <p className="py-12 text-center text-sm text-clay-800">Your app preview will appear here.</p>
+              <div hidden={tab !== 'Preview'} className={`relative min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
+                {Array.from(new Set([displayedId, version?.previewId].filter((id): id is string => !!id))).map((id) => {
+                  const candidate = id === version?.previewId
+                  const staging = candidate && updatingFrame
+                  return (
+                    <div key={id} aria-hidden={staging || undefined}
+                      className={staging ? 'pointer-events-none absolute inset-0 overflow-hidden px-4 py-8 opacity-0 sm:px-6' : undefined}>
+                      <FlutterPreview key={previewAttempts[id] ?? 0}
+                        preview={candidate ? preview : currentPreview} deviceFrame
+                        interactive={!staging}
+                        route={currentRoute.current}
+                        onRouteChange={staging ? undefined : (route) => { currentRoute.current = route }}
+                        onFrameReady={candidate ? () => { setDisplayedId(id); setFailedPreview(undefined) } : undefined}
+                        onFrameError={staging ? () => setFailedPreview(id) : undefined}
+                        onTextChange={candidate && !staging && (!busy || editingText) ? changePreviewText : undefined}
+                        onEditingChange={setEditingText} />
+                    </div>
+                  )
+                })}
+                {failedPreview && updatingFrame && (
+                  <div className="relative z-10 mx-auto mb-3 w-fit rounded-lg bg-[#fff8ef] px-3 py-2 text-sm text-clay-900">
+                    <p role="alert">The updated preview couldn’t load.</p>
+                    <button type="button" className="underline" onClick={() => {
+                      currentRoute.current = ''
+                      setFailedPreview(undefined)
+                      setPreviewAttempts((attempts) => ({ ...attempts, [failedPreview]: (attempts[failedPreview] ?? 0) + 1 }))
+                    }}>Reload updated preview</button>
+                  </div>
+                )}
+                {!displayedId && !version?.previewId && (
+                  <div className="py-12 text-center text-sm text-clay-800">
+                    <p role="status">{workspace.error?.message || info?.preview_failed || 'Your app preview will appear here.'}</p>
+                    {version && !busy && (
+                      <button type="button" className="mt-2 underline" onClick={() => queueProjectAction({
+                        action: 'preview', ...(credentials.api_key ? credentials : {}),
+                      })}>Retry preview</button>
+                    )}
+                  </div>
                 )}
               </div>
               <div hidden={tab !== 'Code'} className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                 {version ? (
-                  <ProjectSourceView appId={version.appId} source={version.source}
-                    buildId={apk?.id} buildMatchesSource={apk?.source === version.source}
+                  <ProjectSourceView appId={version.appId} revisionId={version.id} previewId={version.previewId}
+                    buildId={apk?.id} buildMatchesSource={apk?.revisionId === version.id}
                     buildReady={buildStatus === 'SUCCESS'} active={tab === 'Code'} />
                 ) : (
                   <p className="py-12 text-center text-sm text-clay-800">Your generated Dart code will appear here.</p>

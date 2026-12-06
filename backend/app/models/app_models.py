@@ -67,6 +67,21 @@ class AppVersion(Base):
     app: Mapped["App"] = relationship(back_populates="versions")
 
 
+class AppEdit(Base):
+    __tablename__ = "app_edits"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    app_id: Mapped[str] = mapped_column(ForeignKey("apps.id"), index=True)
+    base_version_id: Mapped[str] = mapped_column(String)
+    action: Mapped[str] = mapped_column(String)
+    prompt: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String, default="queued")
+    message: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class Build(Base):
     __tablename__ = "builds"
 

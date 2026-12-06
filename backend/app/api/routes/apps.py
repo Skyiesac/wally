@@ -9,11 +9,11 @@ from sqlalchemy.orm import Session
 
 from app.api.routes.generation import to_generation_response
 from app.api.schemas import AppResponse, CreateAppRequest, GenerationResponse, RefineAppRequest, SaveAppSourceRequest
-from app.build.project_source import ProjectSource, app_project_config, read_project_source
+from app.build.project_source import ProjectSource, app_project_config, latest_app_version, read_project_source
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.database import get_db
 from app.generation.orchestrator import GenerationOrchestrator, GenerationRequest as GenRequest
-from app.models.app_models import App, AppVersion, Build, User
+from app.models.app_models import App, AppEdit, AppVersion, Build, User
 from app.validation.validators import validate_dart_code
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
@@ -83,12 +83,15 @@ async def get_app(app_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{app_id}/project", response_model=ProjectSource)
-def get_app_project(app_id: str, db: Session = Depends(get_db)):
+def get_app_project(app_id: str, revision_id: str | None = None, db: Session = Depends(get_db)):
     app = db.get(App, app_id)
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
+    revision = db.get(AppVersion, revision_id) if revision_id else None
+    if revision_id and (revision is None or revision.app_id != app_id):
+        raise HTTPException(status_code=404, detail="Project version not found")
     try:
-        config = app_project_config(db, app, "1.0.0")
+        config = app_project_config(db, app, "1.0.0", revision)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     with TemporaryDirectory(prefix="wally-project-") as project:
@@ -100,6 +103,9 @@ def save_app_source(db: Session, app_id: str, base_source: str, code: str, promp
     app = db.scalar(select(App).where(App.id == app_id).with_for_update().execution_options(populate_existing=True))
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
+    latest = latest_app_version(db, app_id)
+    if latest and (latest.generation_metadata or {}).get("project_files"):
+        raise HTTPException(status_code=409, detail="Open the app workspace to update this project.")
     if app.generated_code == code:
         return app
     if app.generated_code != base_source:
@@ -157,6 +163,7 @@ async def delete_app(app_id: str, db: Session = Depends(get_db)):
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
     db.query(Build).filter(Build.app_id == app_id).delete()
+    db.query(AppEdit).filter(AppEdit.app_id == app_id).delete()
     db.query(AppVersion).filter(AppVersion.app_id == app_id).delete()
     db.delete(app)
     db.commit()

@@ -83,7 +83,7 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
     try:
         project_dir = _prepare_build_directory(build_id)
         result = _run_flutter_build(build_id, project_dir)
-        if not result["success"]:
+        if not result["success"] and not (Path(project_dir) / ".wally-versioned-project").is_file():
             repair_result = _attempt_ai_build_repair(
                 build_id=build_id,
                 project_dir=project_dir,
@@ -330,7 +330,6 @@ def _instrument_preview_text(project: Path) -> bytes | None:
             [
                 str(sdk / "bin/dart"), f"--packages={package_config}",
                 str(scripts / "instrument_preview_text.dart"), str(project), str(sdk),
-                str(Path(FLUTTER_TEMPLATE_DIR) / "lib/generated_app.dart.template"),
             ],
             project,
             timeout=90,
@@ -406,16 +405,20 @@ def _prepare_build_directory(build_id: str) -> str:
 
 
 def _run_flutter_build(build_id: str, project_dir: str) -> dict:
-    if TemplateManager.update_staged_widget_wrapper(project_dir):
+    versioned = (Path(project_dir) / ".wally-versioned-project").is_file()
+    if not versioned and TemplateManager.update_staged_widget_wrapper(project_dir):
         _append_build_log(build_id, "Updated the staged Flutter widget wrapper.\n")
+    build_command = FLUTTER_BUILD_COMMAND
+    if versioned and (Path(project_dir) / "pubspec.lock").is_file():
+        build_command = build_command.replace("flutter pub get", "flutter pub get --enforce-lockfile", 1)
     if settings.BUILD_RUNNER == "local":
-        command = ["sh", "-c", FLUTTER_BUILD_COMMAND]
+        command = ["sh", "-c", build_command]
         _append_build_log(build_id, "Starting APK build with the worker’s Flutter SDK.\n")
         result = _run_logged_command(build_id, command, cwd=project_dir, timeout=settings.BUILD_TIMEOUT)
         return _flutter_build_result(result, project_dir, result.stdout, "local")
 
     """Run Flutter build in Docker container."""
-    cmd = _docker_build_command(project_dir)
+    cmd = _docker_build_command(project_dir, build_command)
     _append_build_log(
         build_id,
         "Starting APK build with Docker...\n"
@@ -435,7 +438,7 @@ def _run_flutter_build(build_id: str, project_dir: str) -> dict:
         runner = "sudo-docker"
         combined_log += result.stdout
     if result.returncode != 0 and _local_flutter_available():
-        local_cmd = ["sh", "-c", FLUTTER_BUILD_COMMAND]
+        local_cmd = ["sh", "-c", build_command]
         _append_build_log(
             build_id,
             "\nDocker build did not complete. Retrying with local Flutter...\n"

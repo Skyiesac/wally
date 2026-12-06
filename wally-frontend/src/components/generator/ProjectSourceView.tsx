@@ -115,10 +115,11 @@ function ExplorerIcon({ name, className = '' }: {
 }
 
 export function ProjectSourceView({
-  appId, source, buildId, buildMatchesSource, buildReady, active,
+  appId, revisionId, previewId, buildId, buildMatchesSource, buildReady, active,
 }: {
   appId: string
-  source: string
+  revisionId: string
+  previewId: string | null
   buildId?: string
   buildMatchesSource: boolean
   buildReady: boolean
@@ -134,10 +135,10 @@ export function ProjectSourceView({
   const project = useQuery({
     queryKey: scope === 'apk'
       ? ['flutter-project', 'apk', completedBuild]
-      : ['flutter-project', 'app', appId, source, buildId],
+      : ['flutter-project', 'app', appId, revisionId, previewId, buildId],
     queryFn: () => scope === 'apk' && completedBuild
       ? apiClient.getBuildProject(completedBuild)
-      : apiClient.getAppProject(appId),
+      : apiClient.getAppProject(appId, revisionId),
     enabled: active,
     staleTime: Infinity,
     retry: (count, error) => count < 1 && !(error instanceof APIError && error.status === 404),

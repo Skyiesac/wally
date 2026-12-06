@@ -40,6 +40,7 @@ class BuildRequest(BaseModel):
     version: str = Field(default="1.0.0")
     provider: Optional[str] = None
     api_key: Optional[str] = None
+    project_version_id: str | None = None
 
 
 # Response schemas

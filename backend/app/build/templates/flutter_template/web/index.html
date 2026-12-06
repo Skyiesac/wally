@@ -13,8 +13,20 @@
         window.wallyPreviewTextCommand?.(event.data.command);
       }
     });
+    const reportRoute = () => window.parent.postMessage({ type: 'wally-preview-route', hash: window.location.hash }, '*');
+    window.addEventListener('hashchange', reportRoute);
+    window.addEventListener('popstate', reportRoute);
+    for (const method of ['pushState', 'replaceState']) {
+      const change = window.history[method].bind(window.history);
+      window.history[method] = (...args) => {
+        const result = change(...args);
+        reportRoute();
+        return result;
+      };
+    }
     window.addEventListener('flutter-first-frame', () => {
       window.parent.postMessage('wally-flutter-preview-ready', '*');
+      reportRoute();
     }, { once: true });
   </script>
   <script src="flutter_bootstrap.js" async></script>

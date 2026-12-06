@@ -89,6 +89,39 @@ export interface BuildRequest {
   version: string
   provider?: LLMProvider
   api_key?: string
+  project_version_id?: string
+}
+
+export interface WorkspaceTurn {
+  id: string
+  action: 'edit' | 'preview' | 'text' | 'restore'
+  prompt: string
+  status: 'queued' | 'working' | 'success' | 'error'
+  reply: string
+}
+
+export interface AppWorkspace {
+  id: string
+  name: string
+  original_prompt: string
+  version_id: string
+  source: string
+  preview_id: string | null
+  active: WorkspaceTurn | null
+  preview_failed: string | null
+  history: WorkspaceTurn[]
+  versions: { id: string; number: number; prompt: string }[]
+}
+
+export interface WorkspaceEditRequest {
+  id: string
+  base_version_id: string
+  action: WorkspaceTurn['action']
+  prompt?: string
+  source?: string
+  version_id?: string
+  provider?: LLMProvider
+  api_key?: string
 }
 
 export interface WSMessage {

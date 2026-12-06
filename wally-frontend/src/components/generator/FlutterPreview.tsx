@@ -26,24 +26,47 @@ function PreviewFrame({
   deviceFrame,
   onTextChange,
   onEditingChange,
+  route,
+  onRouteChange,
+  onFrameReady,
+  onFrameError,
+  interactive,
 }: {
   id: string
   ranges?: PreviewTextRange[] | null
   deviceFrame: boolean
   onTextChange?: (range: PreviewTextRange, value: string) => void
   onEditingChange?: (editing: boolean) => void
+  route?: string
+  onRouteChange?: (route: string) => void
+  onFrameReady?: () => void
+  onFrameError?: () => void
+  interactive: boolean
 }) {
   const iframe = useRef<HTMLIFrameElement>(null)
+  const initialRoute = useRef(route)
+  const frameEvents = useRef({ onFrameReady, onFrameError, onRouteChange })
+  frameEvents.current = { onFrameReady, onFrameError, onRouteChange }
   const [status, setStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading')
   const [editing, setEditing] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setStatus('unavailable'), 30000)
+    const timeout = window.setTimeout(() => {
+      setStatus('unavailable')
+      frameEvents.current.onFrameError?.()
+    }, 30000)
     const onMessage = (event: MessageEvent) => {
-      if (event.source === iframe.current?.contentWindow && event.data === 'wally-flutter-preview-ready') {
+      if (event.source !== iframe.current?.contentWindow) return
+      if (event.data === 'wally-flutter-preview-ready') {
         window.clearTimeout(timeout)
         setStatus('ready')
+        frameEvents.current.onFrameReady?.()
+      } else if (event.data?.type === 'wally-preview-route' && typeof event.data.hash === 'string') {
+        const hash = event.data.hash
+        if (hash === '' || (hash.startsWith('#/') && hash.length <= 1000)) {
+          frameEvents.current.onRouteChange?.(hash)
+        }
       }
     }
     window.addEventListener('message', onMessage)
@@ -112,8 +135,9 @@ function PreviewFrame({
           key={loadAttempt}
           ref={iframe}
           title="Flutter app preview"
+          tabIndex={interactive ? undefined : -1}
           sandbox="allow-scripts"
-          src={apiClient.getPreviewURL(id)}
+          src={apiClient.getPreviewURL(id) + (initialRoute.current ?? '')}
           className={deviceFrame ? 'block aspect-[9/18] w-full bg-white' :
             'mx-auto block h-[680px] w-full max-w-[390px] rounded-xl border border-earth-200 bg-white'}
         />
@@ -131,6 +155,11 @@ export function FlutterPreview({
   onRetry,
   onTextChange,
   onEditingChange,
+  route,
+  onRouteChange,
+  onFrameReady,
+  onFrameError,
+  interactive = true,
 }: {
   preview: ReturnType<typeof useFlutterPreview>
   submitting?: boolean
@@ -140,6 +169,11 @@ export function FlutterPreview({
   onRetry?: () => void
   onTextChange?: (range: PreviewTextRange, value: string) => void
   onEditingChange?: (editing: boolean) => void
+  route?: string
+  onRouteChange?: (route: string) => void
+  onFrameReady?: () => void
+  onFrameError?: () => void
+  interactive?: boolean
 }) {
   const { id, data, error } = preview
   const waiting = submitting || preview.waiting
@@ -163,6 +197,11 @@ export function FlutterPreview({
             deviceFrame={deviceFrame}
             onTextChange={onTextChange}
             onEditingChange={onEditingChange}
+            route={route}
+            onRouteChange={onRouteChange}
+            onFrameReady={onFrameReady}
+            onFrameError={onFrameError}
+            interactive={interactive}
           />
         </>
       ) : (

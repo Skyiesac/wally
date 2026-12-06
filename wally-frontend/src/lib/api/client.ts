@@ -9,6 +9,9 @@ import type {
   SaveAppSourceRequest,
   BuildRequest,
   App,
+  AppWorkspace,
+  WorkspaceEditRequest,
+  WorkspaceTurn,
   Build,
 } from './types'
 
@@ -165,8 +168,20 @@ class APIClient {
     return this.request<App>(`/api/apps/${appId}`)
   }
 
-  async getAppProject(appId: string): Promise<FlutterProject> {
-    return this.request(`/api/apps/${appId}/project`, { cache: 'no-store' })
+  async getAppProject(appId: string, revisionId: string): Promise<FlutterProject> {
+    return this.request(`/api/apps/${appId}/project?revision_id=${encodeURIComponent(revisionId)}`, { cache: 'no-store' })
+  }
+
+  async getAppWorkspace(appId: string): Promise<AppWorkspace> {
+    return this.request(`/api/apps/${appId}/workspace`, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
+  }
+
+  async submitWorkspaceEdit(appId: string, request: WorkspaceEditRequest): Promise<WorkspaceTurn> {
+    return this.request(`/api/apps/${appId}/edits`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(10000),
+    })
   }
 
   async refineApp(appId: string, request: RefineAppRequest): Promise<GenerationResponse> {
