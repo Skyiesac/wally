@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.dialects.postgresql import insert
 
-from .api.routes import apps, builds, generation, websocket
+from .api.routes import apps, builds, generation, previews, websocket
 from .config import settings
 from .database import Base, engine
 from .models import User
@@ -48,6 +48,7 @@ app.add_middleware(
 app.include_router(generation.router)
 app.include_router(apps.router)
 app.include_router(builds.router)
+app.include_router(previews.router)
 app.include_router(websocket.router)
 
 

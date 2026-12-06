@@ -1,0 +1,81 @@
+from base64 import b64encode
+from pathlib import Path
+from zipfile import ZipFile
+
+from pydantic import BaseModel
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.build.template_manager import ProjectConfig
+from app.models.app_models import App, Build
+from app.validation.validators import validate_dart_code
+
+
+# Keep the project inputs and generated source, without SDK paths, tool caches,
+# signing material, or compiled output directories.
+PROJECT_FILES = (
+    "pubspec.yaml",
+    "pubspec.lock",
+    "lib/**/*.dart",
+    "assets/**/*",
+    "web/index.html",
+    "android/*.gradle.kts",
+    "android/gradle.properties",
+    "android/gradlew",
+    "android/gradlew.bat",
+    "android/gradle/wrapper/*",
+    "android/app/*.gradle.kts",
+    "android/app/src/**/*",
+)
+
+
+class ProjectFile(BaseModel):
+    path: str
+    text: str | None = None
+    base64: str | None = None
+
+
+class ProjectSource(BaseModel):
+    files: list[ProjectFile]
+    apk_entries: list[str] | None = None
+
+
+def app_project_config(db: Session, app: App, version: str) -> ProjectConfig:
+    component_name = validate_dart_code(app.generated_code).component_name
+    if component_name is None:
+        raise ValueError("Generated code has no widget class")
+    last_build = db.scalar(select(func.max(Build.build_number)).where(Build.app_id == app.id))
+    return ProjectConfig(
+        app_name=app.name,
+        package_name=app.package_name,
+        description=app.description or "",
+        generated_code=app.generated_code,
+        component_name=component_name,
+        version=version,
+        build_number=(last_build or 0) + 1,
+    )
+
+
+def project_source_key(build_id: str) -> str:
+    return f"builds/{build_id}/project-source.json"
+
+
+def read_project_source(project_dir: str, apk_path: str | None = None) -> ProjectSource:
+    project = Path(project_dir).resolve()
+    paths = {path for pattern in PROJECT_FILES for path in project.glob(pattern)}
+    files = []
+    for path in sorted(paths):
+        if not path.is_file() or not path.resolve().is_relative_to(project):
+            continue
+        relative = path.relative_to(project).as_posix()
+        contents = path.read_bytes()
+        try:
+            files.append(ProjectFile(path=relative, text=contents.decode("utf-8")))
+        except UnicodeDecodeError:
+            files.append(ProjectFile(path=relative, base64=b64encode(contents).decode("ascii")))
+
+    apk_entries = None
+    if apk_path is not None:
+        with ZipFile(apk_path) as apk:
+            apk_entries = sorted(entry.filename for entry in apk.infolist() if not entry.is_dir())
+    return ProjectSource(files=files, apk_entries=apk_entries)

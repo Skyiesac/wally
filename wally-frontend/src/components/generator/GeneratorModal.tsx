@@ -1,484 +1,365 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
-import { apiClient } from '@/lib/api/client'
-import {
-  useBuild,
-  useBuildLogs,
-  useCreateApp,
-  useCreateBuild,
-  useGenerateCode,
-} from '@/lib/api/hooks'
-import type { GenerationResponse } from '@/lib/api/types'
-import {
-  BUILD_STATUS_COLORS,
-  BUILD_STATUS_LABELS,
-  LLM_PROVIDERS,
-} from '@/lib/constants'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { Input } from '@/components/ui/Input'
+import { Select } from '@/components/ui/Select'
+import { Textarea } from '@/components/ui/Textarea'
+import { APIError, apiClient } from '@/lib/api/client'
+import { useBuild, useBuildLogs, useCreateApp, useCreateBuild, useGenerateCode } from '@/lib/api/hooks'
+import type { LLMProvider, PreviewTextRange } from '@/lib/api/types'
+import { BUILD_STATUS_COLORS, BUILD_STATUS_LABELS, LLM_PROVIDERS } from '@/lib/constants'
+import { FlutterPreview, useFlutterPreview } from './FlutterPreview'
+import { ProjectSourceView } from './ProjectSourceView'
+import { applyPreviewTextEdits, type PreviewTextEdit } from './previewText'
 
-const DEFAULT_USER_ID_VALUE = process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001'
-
-type Step = 'form' | 'generating' | 'review' | 'saving' | 'build'
-
-const STEPS = [
-  { n: 1, label: 'Describe' },
-  { n: 2, label: 'Review' },
-  { n: 3, label: 'Build' },
-]
-
-// Prompt input thresholds: match the backend's max_length and cap the
-// auto-growing box so the scroll can't extend without bound.
+const USER_ID = process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001'
 const PROMPT_MAX_LENGTH = 2000
 const PROMPT_MAX_HEIGHT = 176
 const PROMPT_MIN_HEIGHT = 88
+const DEFAULT_CHAT_WIDTH = 35
+const MIN_CHAT_WIDTH = 30
+const MAX_CHAT_WIDTH = 60
 
-type PreviewSpec = NonNullable<GenerationResponse['preview']>
-type PreviewScreen = PreviewSpec['screens'][number]
-type PreviewElement = PreviewScreen['elements'][number]
-type PreviewAction = PreviewScreen['actions'][number]
+type SavedVersion = { appId: string; source: string; previewId?: string; previewSource?: string }
+type ChatMessage = { prompt: string; status: 'pending' | 'success' | 'error'; reply: string }
 
-function textOnColor(hex: string) {
-  const channels = [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255)
-  const [red, green, blue] = channels.map((channel) =>
-    channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
-  )
-  return red * 0.2126 + green * 0.7152 + blue * 0.0722 > 0.179 ? '#18181b' : '#ffffff'
+const tabClass = (active: boolean) =>
+  'inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold transition-colors sm:px-4 ' +
+  (active ? 'bg-[#804925] text-white shadow-sm' : 'text-clay-900 hover:bg-white/50')
+
+const iconPaths = {
+  build: 'M6 4l14 8-14 8z',
+  chat: 'M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.5-3A7.5 7.5 0 1 1 20 11.5Z',
+  close: 'm6 6 12 12M18 6 6 18',
+  code: 'm8 7-5 5 5 5m8-10 5 5-5 5',
+  download: 'M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4',
+  edit: 'm14 6 4 4M5 19l4-.8L20 7l-4-4L5 14.2 4 19z',
+  phone: 'M8 3h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm3 15h2',
+  send: 'm3 5 18 7-18 7 4-7-4-7Zm4 7h14',
+  user: 'M15.5 7.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM5 20v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2',
+  wally: 'M12 20V4m0 10C5 14 3 9 4 5c5 0 8 3 8 8m0 1c7 0 9-5 8-9-5 0-8 3-8 8',
 }
 
-function AppPreview({ preview, appName }: { preview: PreviewSpec | null | undefined; appName: string }) {
-  const screens = preview?.screens ?? []
-  const [activeScreenId, setActiveScreenId] = useState(screens[0]?.id ?? '')
-  const [values, setValues] = useState<Record<string, string | number | boolean | string[]>>({})
-  const activeScreen = screens.find((screen) => screen.id === activeScreenId) ?? screens[0]
-  const title = appName.trim() || preview?.app_name || activeScreen?.title || 'Preview'
-  const primaryColor = preview?.theme?.primary_color || '#7c3f2d'
-  const accentColor = preview?.theme?.accent_color || '#f0ebe3'
-  const backgroundColor = preview?.theme?.background_color || '#f7f7fa'
-  const surfaceColor = preview?.theme?.surface_color || '#ffffff'
-  const textColor = preview?.theme?.text_color || '#211f28'
-  const primaryTextColor = textOnColor(primaryColor)
-
-  useEffect(() => {
-    setActiveScreenId(preview?.screens[0]?.id ?? '')
-    setValues({})
-  }, [preview])
-
-  const valueKey = (elementId: string) => `${activeScreen?.id}/${elementId}`
-  const readValue = (element: PreviewElement) => values[valueKey(element.id)] ?? element.value ?? ''
-  const displayValue = (element: PreviewElement) => {
-    const value = readValue(element)
-    return typeof value === 'boolean' ? (value ? 'On' : 'Off') : value
-  }
-  const readItems = (element: PreviewElement) => {
-    const value = values[valueKey(element.id)]
-    return Array.isArray(value) ? value : element.items ?? []
-  }
-
-  const applyAction = (action: PreviewAction) => {
-    if (action.effect === 'navigate') {
-      const target = screens.find((screen) => screen.id === action.target)
-      if (target) setActiveScreenId(target.id)
-      return
-    }
-    const targetElement = activeScreen?.elements.find((element) => element.id === action.target)
-    if (!targetElement) return
-    const targetKey = valueKey(targetElement.id)
-
-    setValues((current) => {
-      const currentValue = current[targetKey] ?? targetElement.value ?? ''
-      if (action.effect === 'append') {
-        const source = activeScreen?.elements.find((element) => element.id === action.input_id && element.type === 'input')
-        if (!source) return current
-        const sourceKey = valueKey(source.id)
-        const input = String(current[sourceKey] ?? source.value ?? '').trim()
-        if (!input) return current
-        const items = Array.isArray(currentValue) ? currentValue : targetElement.items ?? []
-        return { ...current, [targetKey]: [...items, input], [sourceKey]: '' }
-      }
-      if (action.effect === 'toggle') {
-        const isOn = currentValue === true || /^(true|on)$/i.test(String(currentValue).trim())
-        return { ...current, [targetKey]: !isOn }
-      }
-      const numberValue = Number.parseInt(String(currentValue), 10) || 0
-      return { ...current, [targetKey]: numberValue + (action.effect === 'increment' ? 1 : -1) }
-    })
-  }
-
-  const renderElement = (element: PreviewElement) => {
-    if (element.type === 'heading') {
-      return <h5 key={element.id} className="text-base font-semibold tracking-tight">{element.label || displayValue(element)}</h5>
-    }
-    if (element.type === 'list') {
-      const items = readItems(element)
-      return (
-        <div key={element.id} className="space-y-2">
-          {element.label && <p className="text-xs font-semibold">{element.label}</p>}
-          {items.map((item, index) => (
-            <div key={`${element.id}-${index}`} className="rounded-lg p-3 text-sm" style={{ backgroundColor: surfaceColor }}>
-              {item}
-            </div>
-          ))}
-        </div>
-      )
-    }
-    if (element.type === 'stat') {
-      return (
-        <div key={element.id} className="rounded-xl p-3" style={{ backgroundColor: surfaceColor }}>
-          <p className="text-xs opacity-80">{element.label}</p>
-          <p className="mt-1 text-2xl font-semibold tabular-nums">{displayValue(element)}</p>
-        </div>
-      )
-    }
-    if (element.type === 'input') {
-      return (
-        <label key={element.id} className="block">
-          <span className="text-xs font-semibold">{element.label}</span>
-          <input
-            value={String(readValue(element))}
-            onChange={(event) => setValues((current) => ({ ...current, [valueKey(element.id)]: event.target.value }))}
-            className="mt-1 w-full rounded-lg border border-current/20 px-3 py-2 text-sm"
-            style={{ backgroundColor: surfaceColor }}
-          />
-        </label>
-      )
-    }
-    if (element.type === 'progress') {
-      const percent = Math.min(100, Math.max(0, Number.parseInt(String(readValue(element)), 10) || 0))
-      return (
-        <div key={element.id} className="rounded-lg p-3" style={{ backgroundColor: surfaceColor }}>
-          <div className="flex justify-between text-xs">
-            <span>{element.label}</span>
-            <span>{percent}%</span>
-          </div>
-          <div className="mt-2 h-2 rounded-full bg-earth-200">
-            <div className="h-full rounded-full" style={{ width: `${percent}%`, backgroundColor: primaryColor }} />
-          </div>
-        </div>
-      )
-    }
-    if (element.type === 'image') {
-      return (
-        <div key={element.id} className="rounded-lg border border-earth-200 bg-white p-3">
-          <div className="h-24 rounded-md" style={{ background: `linear-gradient(135deg, ${accentColor}, ${primaryColor})` }} />
-          <p className="mt-2 text-sm font-semibold text-ink-700">{element.label}</p>
-        </div>
-      )
-    }
-    if (element.type === 'button') {
-      const buttonAction = activeScreen?.actions.find((action) => action.id === element.action_id)
-      if (!buttonAction) return null
-      return (
-        <button
-          key={element.id}
-          type="button"
-          onClick={() => applyAction(buttonAction)}
-          className="w-full rounded-xl px-4 py-3 text-sm font-semibold transition-all hover:brightness-110 active:scale-[0.98]"
-          style={{ backgroundColor: primaryColor, color: primaryTextColor }}
-        >
-          {element.label || buttonAction.label}
-        </button>
-      )
-    }
-    return (
-      <div key={element.id} className="space-y-1 text-sm leading-relaxed">
-        {element.label && <p className="font-medium">{element.label}</p>}
-        {displayValue(element) !== '' && <p className="opacity-80">{displayValue(element)}</p>}
-      </div>
-    )
-  }
-
-  if (!activeScreen) {
-    return (
-      <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-        The interactive preview is unavailable. You can still review the Flutter code or build the APK.
-      </div>
-    )
-  }
-
-  const inlineActionIds = new Set(
-    activeScreen.elements.filter((element) => element.type === 'button').map((element) => element.action_id)
-  )
-  const footerActions = activeScreen.actions.filter((action) => !inlineActionIds.has(action.id))
-
+function BuilderIcon({ name, className = 'h-4 w-4' }: { name: keyof typeof iconPaths; className?: string }) {
   return (
-    <figure className="mx-auto w-full max-w-[350px]">
-      <div className="rounded-[2rem] border-[9px] border-ink-900 bg-ink-900 shadow-paper">
-        <div className="overflow-hidden rounded-[1.45rem]" style={{ backgroundColor, color: textColor }}>
-          <h3 className="truncate px-4 py-3 text-base font-semibold" style={{ backgroundColor: primaryColor, color: primaryTextColor }}>
-            {title}
-          </h3>
-
-          <div className="flex max-h-[480px] min-h-[320px] flex-col overflow-y-auto px-4 py-4">
-            {screens.length > 1 && (
-              <div className="mb-4 grid rounded-full p-1 text-xs font-medium" style={{ backgroundColor: surfaceColor, gridTemplateColumns: `repeat(${screens.length}, minmax(0, 1fr))` }}>
-                {screens.map((screen) => (
-                  <button
-                    key={screen.id}
-                    type="button"
-                    onClick={() => setActiveScreenId(screen.id)}
-                    className="truncate rounded-full px-2 py-2"
-                    aria-pressed={activeScreen.id === screen.id}
-                    style={activeScreen.id === screen.id ? { backgroundColor: accentColor, color: textOnColor(accentColor) } : undefined}
-                  >
-                    {screen.title}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {(activeScreen.title !== title || activeScreen.subtitle) && (
-              <div className="mb-4">
-                {activeScreen.title !== title && <h4 className="text-xl font-semibold tracking-tight">{activeScreen.title}</h4>}
-                {activeScreen.subtitle && <p className="mt-1 text-sm leading-relaxed opacity-80">{activeScreen.subtitle}</p>}
-              </div>
-            )}
-
-            <div className="flex-1 space-y-3">{activeScreen.elements.map(renderElement)}</div>
-
-            {footerActions.length > 0 && (
-              <div className="mt-5 space-y-2">
-                {footerActions.map((action) => (
-                  <button
-                    key={action.id}
-                    type="button"
-                    onClick={() => applyAction(action)}
-                    className="w-full rounded-xl px-4 py-2.5 text-sm font-semibold transition-all hover:brightness-110 active:scale-[0.98]"
-                    style={{ backgroundColor: primaryColor, color: primaryTextColor }}
-                  >
-                    {action.label}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-      <figcaption className="mt-3 text-center text-xs text-ink-500">Interactive browser mockup</figcaption>
-    </figure>
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+      strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <path d={iconPaths[name]} />
+    </svg>
   )
 }
 
-export default function GeneratorModal({
-  open,
-  onClose,
-}: {
-  open: boolean
-  onClose: () => void
-}) {
-  const [step, setStep] = useState<Step>('form')
-  const [prompt, setPrompt] = useState('')
-  const [appName, setAppName] = useState('')
-  const [provider, setProvider] = useState('openai')
-  const [apiKey, setApiKey] = useState('')
-  const [error, setError] = useState<string | null>(null)
-  const [result, setResult] = useState<GenerationResponse | null>(null)
-  const [buildId, setBuildId] = useState<string | null>(null)
-  const promptRef = useRef<HTMLTextAreaElement>(null)
+export default function GeneratorModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return open ? <BuilderWorkspace onClose={onClose} /> : null
+}
 
+function BuilderWorkspace({ onClose }: { onClose: () => void }) {
+  const [appName, setAppName] = useState('')
+  const [provider, setProvider] = useState<LLMProvider>('openai')
+  const [apiKey, setApiKey] = useState('')
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [prompt, setPrompt] = useState('')
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [version, setVersion] = useState<SavedVersion>()
+  const [tab, setTab] = useState<'Preview' | 'Code'>('Preview')
+  const [mobilePanel, setMobilePanel] = useState<'Chat' | 'Workspace'>('Chat')
+  const [chatWidth, setChatWidth] = useState(DEFAULT_CHAT_WIDTH)
+  const [resizing, setResizing] = useState(false)
+  const [previewProgress, setPreviewProgress] = useState<string>()
+  const [previewError, setPreviewError] = useState<Error>()
+  const [actionError, setActionError] = useState<string>()
+  const [publishing, setPublishing] = useState(false)
+  const [editingText, setEditingText] = useState(false)
+  const [savingText, setSavingText] = useState(false)
+  const [textEdits, setTextEdits] = useState<Record<number, PreviewTextEdit>>({})
+  const [apk, setApk] = useState<{ id: string; source: string }>()
+  const conversation = useRef<HTMLDivElement>(null)
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+  const split = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointer: number; start: number; containerWidth: number; chatWidth: number }>()
+
+  const queryClient = useQueryClient()
   const generate = useGenerateCode()
   const createApp = useCreateApp()
   const createBuild = useCreateBuild()
-  const build = useBuild(buildId)
-  const failedBuild = build.data?.status === 'FAILED' ? build.data : null
-  // Fetch logs only once the build has failed, so error_log is fresh
-  const logs = useBuildLogs(failedBuild?.id ?? null)
+  const preview = useFlutterPreview(version?.previewId)
+  const build = useBuild(apk?.id ?? null)
+  const buildStatus = build.data?.status
+  const logs = useBuildLogs(buildStatus === 'FAILED' ? apk?.id ?? null : null)
 
-  const reset = () => {
-    setStep('form')
-    setPrompt('')
-    setAppName('')
-    setProvider('openai')
-    setApiKey('')
-    setError(null)
-    setResult(null)
-    setBuildId(null)
-  }
+  const sending = messages.at(-1)?.status === 'pending'
+  const busy = sending || publishing || savingText || createBuild.isPending
+  const building = !!apk && (!buildStatus ? !build.error : ['PENDING', 'QUEUED', 'BUILDING'].includes(buildStatus))
+  const editedSource = version?.previewSource
+    ? applyPreviewTextEdits(version.previewSource, Object.values(textEdits))
+    : version?.source
+  const unsavedText = editedSource !== version?.source
+  const canSend = !busy && !editingText && !unsavedText
+  const name = appName.trim() || 'My Wally App'
+  const credentials = { provider, api_key: apiKey.trim() }
 
-  // Grow the prompt box with its content, capped at a max height threshold
   useEffect(() => {
-    const el = promptRef.current
-    if (!el) return
-    el.style.height = 'auto'
-    const next = Math.max(Math.min(el.scrollHeight, PROMPT_MAX_HEIGHT), PROMPT_MIN_HEIGHT)
-    el.style.height = `${next}px`
-    el.style.overflowY = el.scrollHeight > PROMPT_MAX_HEIGHT ? 'auto' : 'hidden'
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose()
+    }
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  useEffect(() => {
+    const panel = conversation.current
+    if (panel) panel.scrollTop = settingsOpen ? 0 : panel.scrollHeight
+  }, [messages, mobilePanel, settingsOpen])
+
+  useEffect(() => {
+    const input = promptRef.current
+    if (!input) return
+    input.style.height = 'auto'
+    input.style.height = `${Math.max(PROMPT_MIN_HEIGHT, Math.min(PROMPT_MAX_HEIGHT, input.scrollHeight))}px`
+    input.style.overflowY = input.scrollHeight > PROMPT_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [prompt])
 
-  // Close on Escape + lock body scroll while open
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        reset()
-        onClose()
+  function updateReply(status: ChatMessage['status'], reply: string) {
+    setMessages((history) => history.map((message, index) =>
+      index === history.length - 1 ? { ...message, status, reply } : message,
+    ))
+  }
+
+  function resizeChat(width: number) {
+    setChatWidth(Math.max(MIN_CHAT_WIDTH, Math.min(MAX_CHAT_WIDTH, Math.round(width))))
+  }
+
+  function finishResize(pointer: number) {
+    if (drag.current?.pointer !== pointer) return
+    drag.current = undefined
+    setResizing(false)
+  }
+
+  async function preparePreview(source: string) {
+    setPreviewProgress('Preparing Flutter preview…')
+    try {
+      const { id } = await apiClient.createPreview({ app_name: name, generated_code: source, ...credentials })
+      let status = await apiClient.getPreview(id)
+      while (status.status === 'pending') {
+        setPreviewProgress(status.message || 'Preparing Flutter preview…')
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+        status = await apiClient.getPreview(id)
       }
+      queryClient.setQueryData(['flutter-preview', id], status)
+      return { id, status, source: status.generated_code ?? source }
+    } finally {
+      setPreviewProgress(undefined)
     }
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    window.addEventListener('keydown', onKey)
-    return () => {
-      document.body.style.overflow = prevOverflow
-      window.removeEventListener('keydown', onKey)
+  }
+
+  async function publishPreview(base: SavedVersion, source: string, request: string, requirePreview: boolean) {
+    setPublishing(true)
+    try {
+      const rendered = await preparePreview(source)
+      if (requirePreview && rendered.status.status !== 'ready') {
+        throw new Error('Wally couldn’t preview this change. Try asking for a smaller change.')
+      }
+      if (rendered.source !== base.source) {
+        await apiClient.saveAppSource(base.appId, {
+          base_source: base.source,
+          generated_code: rendered.source,
+          prompt: request,
+        })
+      }
+      setTextEdits({})
+      setPreviewError(undefined)
+      setVersion({
+        appId: base.appId,
+        source: rendered.source,
+        previewId: rendered.id,
+        previewSource: rendered.source,
+      })
+    } finally {
+      setPublishing(false)
     }
-  }, [open, onClose])
+  }
 
-  if (!open) return null
-
-  const handleGenerate = () => {
-    setError(null)
-    if (prompt.trim().length < 10) {
-      setError('Prompt must be at least 10 characters.')
+  async function sendPrompt() {
+    if (!canSend) return
+    const request = prompt.trim()
+    if (!request) return
+    setActionError(undefined)
+    if (!version && request.length < 10) {
+      setActionError('Describe your app in at least 10 characters.')
       return
     }
-    if (apiKey.trim().length < 10) {
-      setError('Please paste an API key (at least 10 characters).')
+    if (credentials.api_key.length < 10) {
+      setSettingsOpen(true)
+      setActionError('Enter an API key to continue.')
       return
     }
-    setResult(null)
-    setStep('generating')
-    generate.mutate(
-      {
-        prompt: prompt.trim(),
-        provider: provider as 'openai' | 'anthropic' | 'gemini',
-        api_key: apiKey.trim(),
-        user_id: DEFAULT_USER_ID_VALUE,
-      },
-      {
-        onSuccess: (res) => {
-          setResult(res)
-          if (res.success) {
-            setError(null)
-            setStep('review')
-          } else {
-            setError(res.errors.join('\n') || 'Generation failed after several attempts.')
-            setStep('form')
-          }
-        },
-        onError: (e) => {
-          setError(e.message || 'Generation failed — is the API running?')
-          setStep('form')
-        },
+
+    setPrompt('')
+    setSettingsOpen(false)
+    setMessages((history) => [...history, {
+      prompt: request,
+      status: 'pending',
+      reply: version ? 'Working on your change…' : 'Generating your app…',
+    }])
+
+    try {
+      const result = version
+        ? await apiClient.refineApp(version.appId, { refinement_prompt: request, save: false, ...credentials })
+        : await generate.mutateAsync({ prompt: request, user_id: USER_ID, ...credentials })
+      if (!result.success || !result.generated_code) {
+        throw new Error(result.errors.join('\n') || 'Wally couldn’t generate this version. Try rephrasing your request.')
       }
-    )
-  }
 
-  const startBuild = (appId: string, version: string, onQueueError?: () => void) => {
-    setError(null)
-    createBuild.mutate(
-      {
-        app_id: appId,
-        user_id: DEFAULT_USER_ID_VALUE,
-        version,
-        provider: provider as 'openai' | 'anthropic' | 'gemini',
-        api_key: apiKey.trim(),
-      },
-      {
-        onSuccess: (newBuild) => {
-          setBuildId(newBuild.id)
-          setStep('build')
-        },
-        onError: (e) => {
-          setError(e.message || 'Could not start the build.')
-          onQueueError?.()
-        },
+      if (version) {
+        updateReply('pending', 'Checking the updated Flutter app…')
+        if (result.generated_code !== version.source || preview.data?.status !== 'ready') {
+          await publishPreview(version, result.generated_code, request, true)
+        }
+        updateReply('success', 'Your app is ready to review.')
+      } else {
+        const app = await createApp.mutateAsync({
+          name,
+          description: '',
+          prompt: request,
+          generated_code: result.generated_code,
+          component_name: result.validation?.component_name ?? '',
+          user_id: USER_ID,
+        })
+        const initial = { appId: app.id, source: result.generated_code }
+        setVersion(initial)
+        setMobilePanel('Workspace')
+        updateReply('pending', 'App created. Preparing the preview…')
+        try {
+          await publishPreview(initial, initial.source, 'Repair generated source for preview', false)
+        } catch (error) {
+          setPreviewError(error instanceof Error ? error : new Error('Wally couldn’t prepare the preview.'))
+        }
+        updateReply('success', 'Your app was created.')
       }
-    )
+    } catch (error) {
+      updateReply('error', error instanceof Error ? error.message : 'Wally couldn’t complete this request.')
+    }
   }
 
-  const handleSaveAndBuild = () => {
-    if (!result?.success || !result.generated_code) return
-    setError(null)
-    setStep('saving')
-    createApp.mutate(
-      {
-        name: appName.trim() || 'My Wally App',
-        description: '',
-        prompt: prompt.trim(),
-        generated_code: result.generated_code,
-        component_name: result.validation?.component_name ?? '',
-        user_id: DEFAULT_USER_ID_VALUE,
-      },
-      {
-        onSuccess: (app) => startBuild(app.id, '1.0.0', () => setStep('review')),
-        onError: (e) => {
-          setError(e.message || 'Could not save the app.')
-          setStep('review')
-        },
-      }
-    )
+  async function retryPreview() {
+    if (!version || busy || editingText || unsavedText) return
+    setPreviewError(undefined)
+    try {
+      await publishPreview(version, version.source, 'Repair generated source for preview', false)
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error : new Error('Wally couldn’t prepare the preview.'))
+    }
   }
 
-  const handleClose = () => {
-    reset()
-    onClose()
+  function changePreviewText(range: PreviewTextRange, replacement: string) {
+    setTextEdits((edits) => ({ ...edits, [range.start]: { ...range, replacement } }))
   }
 
-  const stepIndex = STEPS.findIndex((s) =>
-    s.n === (step === 'form' ? 1 : step === 'generating' || step === 'review' ? 2 : 3)
-  )
+  async function saveText() {
+    if (!version || !editedSource || !unsavedText || busy || editingText) return
+    setSavingText(true)
+    setActionError(undefined)
+    try {
+      await apiClient.saveAppSource(version.appId, {
+        base_source: version.source,
+        generated_code: editedSource,
+        prompt: 'Edit preview text',
+      })
+      setVersion({ ...version, source: editedSource })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Wally couldn’t save the text changes.')
+    } finally {
+      setSavingText(false)
+    }
+  }
 
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Wally generator"
-    >
-      {/* Backdrop */}
+  async function startBuild() {
+    if (!version || !canSend || building) return
+    setActionError(undefined)
+    try {
+      const result = await createBuild.mutateAsync({
+        app_id: version.appId,
+        user_id: USER_ID,
+        version: '1.0.0',
+        ...credentials,
+      })
+      setApk({ id: result.id, source: version.source })
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Wally couldn’t start the APK build.')
+    }
+  }
+
+  if (!messages.length) {
+    return (
       <div
-        className="absolute inset-0 bg-ink-900/50 backdrop-blur-sm animate-fade-in"
-        onClick={handleClose}
-      />
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Wally generator"
+      >
+        {/* Backdrop */}
+        <div
+          className="absolute inset-0 bg-ink-900/50 backdrop-blur-sm animate-fade-in"
+          onClick={onClose}
+        />
 
-      {/* Panel */}
-      <div className="relative w-full max-w-2xl paper-card animate-slide-up max-h-[90vh] flex flex-col overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between px-6 pt-5 pb-4 border-b border-earth-200/60">
-          <div className="flex items-center gap-2">
-            <span className="font-display text-xl font-bold text-clay-900">Wally</span>
-            <span className="text-xs text-ink-400 font-serif italic">AI app generator</span>
-          </div>
-          <button
-            onClick={handleClose}
-            aria-label="Close"
-            className="w-8 h-8 rounded-full flex items-center justify-center text-ink-400 hover:text-clay-800 hover:bg-earth-100 transition-colors"
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-
-        {/* Steps indicator */}
-        <div className="flex items-center gap-3 px-6 pt-4">
-          {STEPS.map((s, i) => (
-            <div key={s.n} className="flex items-center gap-3 flex-1">
-              <div className="flex items-center gap-2">
-                <span
-                  className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold transition-colors ${
-                    i <= stepIndex ? 'bg-clay-600 text-white' : 'bg-earth-200 text-ink-400'
-                  }`}
-                >
-                  {s.n}
-                </span>
-                <span className={`text-xs font-medium ${i <= stepIndex ? 'text-clay-800' : 'text-ink-400'}`}>
-                  {s.label}
-                </span>
-              </div>
-              {i < STEPS.length - 1 && <div className={`h-px flex-1 ${i < stepIndex ? 'bg-clay-400' : 'bg-earth-200'}`} />}
+        {/* Panel */}
+        <div className="relative w-full max-w-2xl paper-card animate-slide-up max-h-[90vh] flex flex-col overflow-hidden">
+          {/* Header */}
+          <div className="flex items-center justify-between px-6 pt-5 pb-4 border-b border-earth-200/60">
+            <div className="flex items-center gap-2">
+              <span className="font-display text-xl font-bold text-clay-900">Wally</span>
+              <span className="text-xs text-ink-400 font-serif italic">AI app generator</span>
             </div>
-          ))}
-        </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-ink-400 hover:text-clay-800 hover:bg-earth-100 transition-colors"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+            </button>
+          </div>
 
-        {/* Body */}
-        <div className="px-6 py-5 overflow-y-auto">
-          {step === 'form' && (
-            <div className="space-y-4 animate-fade-in">
+          {/* Steps indicator */}
+          <div className="flex items-center gap-3 px-6 pt-4">
+            {['Describe', 'Review', 'Build'].map((label, index) => (
+              <div key={label} className="flex items-center gap-3 flex-1">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-semibold transition-colors ${
+                      index === 0 ? 'bg-clay-600 text-white' : 'bg-earth-200 text-ink-400'
+                    }`}
+                  >
+                    {index + 1}
+                  </span>
+                  <span className={`text-xs font-medium ${index === 0 ? 'text-clay-800' : 'text-ink-400'}`}>
+                    {label}
+                  </span>
+                </div>
+                {index < 2 && <div className="h-px flex-1 bg-earth-200" />}
+              </div>
+            ))}
+          </div>
+
+          {/* Body */}
+          <div className="px-6 py-5 overflow-y-auto">
+            <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }} className="space-y-4 animate-fade-in">
               <div>
-                <label className="block text-sm font-medium text-clay-900 mb-1.5">
+                <label htmlFor="builder-prompt" className="block text-sm font-medium text-clay-900 mb-1.5">
                   What should we build?
                 </label>
                 <textarea
+                  id="builder-prompt"
                   ref={promptRef}
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
@@ -497,8 +378,10 @@ export default function GeneratorModal({
 
               <div className="grid sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-sm font-medium text-clay-900 mb-1.5">App name</label>
+                  <label htmlFor="builder-app-name" className="block text-sm font-medium text-clay-900 mb-1.5">App name</label>
                   <input
+                    id="builder-app-name"
+                    maxLength={100}
                     value={appName}
                     onChange={(e) => setAppName(e.target.value)}
                     placeholder="My Wally App"
@@ -506,10 +389,11 @@ export default function GeneratorModal({
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-clay-900 mb-1.5">Model</label>
+                  <label htmlFor="builder-model" className="block text-sm font-medium text-clay-900 mb-1.5">Model</label>
                   <select
+                    id="builder-model"
                     value={provider}
-                    onChange={(e) => setProvider(e.target.value)}
+                    onChange={(e) => setProvider(e.target.value as LLMProvider)}
                     className="w-full rounded-xl border border-earth-300 bg-white/70 px-3 py-2.5 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-clay-400 focus:border-clay-400 transition-shadow"
                   >
                     {LLM_PROVIDERS.map((p) => (
@@ -522,8 +406,9 @@ export default function GeneratorModal({
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-clay-900 mb-1.5">API key</label>
+                <label htmlFor="builder-api-key" className="block text-sm font-medium text-clay-900 mb-1.5">API key</label>
                 <input
+                  id="builder-api-key"
                   type="password"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
@@ -532,186 +417,294 @@ export default function GeneratorModal({
                   className="w-full rounded-xl border border-earth-300 bg-white/70 px-4 py-2.5 text-sm text-ink-900 placeholder:text-ink-300 focus:outline-none focus:ring-2 focus:ring-clay-400 focus:border-clay-400 transition-shadow"
                 />
                 <p className="mt-1.5 text-xs text-ink-400">
-                  Sent only to the Wally API for this request — never stored.
+                  Used for generation and follow-up requests in this builder session.
                 </p>
               </div>
 
-              {error && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 whitespace-pre-line animate-fade-in">
-                  {error}
+              {actionError && (
+                <div role="alert" className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 whitespace-pre-line animate-fade-in">
+                  {actionError}
                 </div>
               )}
 
               <button
-                onClick={handleGenerate}
-                disabled={generate.isPending}
+                type="submit"
                 className="watercolor-btn w-full disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:translate-y-0"
               >
-                {generate.isPending ? 'Wally is painting your app…' : 'Generate code'}
+                Generate code
               </button>
-            </div>
-          )}
+            </form>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
-          {step === 'generating' && (
-            <div className="flex flex-col items-center justify-center py-16 animate-fade-in">
-              <div className="relative w-16 h-16 mb-6">
-                <div className="absolute inset-0 rounded-full border-4 border-earth-200" />
-                <div className="absolute inset-0 rounded-full border-4 border-transparent border-t-clay-500 animate-spin" />
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Wally Builder · ${name}`}
+      className="fixed inset-0 z-50 flex h-[100dvh] gap-3 overflow-hidden bg-[#f9eee2] p-2 text-[#332016] sm:p-3"
+    >
+      <aside className="relative hidden w-44 shrink-0 flex-col gap-8 overflow-hidden rounded-2xl bg-gradient-to-br from-[#fff8ef] to-[#f2dbc4] p-4 xl:flex 2xl:w-52">
+        <p className="flex items-center gap-2 whitespace-nowrap font-semibold tracking-tight text-[#472918]">
+          <BuilderIcon name="wally" className="h-7 w-7 text-[#985e36]" />
+          Wally Builder
+        </p>
+        <div aria-label="Builder controls" className="space-y-2">
+          <button
+            type="button"
+            onClick={() => { setMobilePanel('Chat'); composerRef.current?.focus() }}
+            className="flex w-full items-center gap-3 rounded-xl bg-[#8c5534] px-3 py-2.5 text-left text-sm font-semibold text-white hover:bg-[#754326]"
+          >
+            <BuilderIcon name="chat" /> Build workspace
+          </button>
+          <button
+            type="button"
+            aria-expanded={settingsOpen}
+            onClick={() => { setMobilePanel('Chat'); setSettingsOpen(!settingsOpen) }}
+            className="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm font-medium text-[#583823] hover:bg-white/60"
+          >
+            <BuilderIcon name="edit" /> Settings
+          </button>
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="mb-2 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[#ead3bd] bg-[#fff8ef] p-2 lg:hidden">
+          <div role="group" aria-label="Builder panel" className="flex min-w-0 gap-1 rounded-xl bg-[#f5e4d3] p-1">
+            {(['Chat', 'Workspace'] as const).map((panel) => (
+              <button key={panel} type="button" aria-pressed={mobilePanel === panel}
+                onClick={() => setMobilePanel(panel)} className={tabClass(mobilePanel === panel)}>
+                {panel}
+              </button>
+            ))}
+          </div>
+          <button type="button" aria-label="Close builder" onClick={onClose}
+            className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-clay-800 hover:bg-[#f5e4d3]">
+            <BuilderIcon name="close" />
+          </button>
+        </header>
+
+        {actionError && (
+          <p role="alert" className="mb-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800">
+            {actionError}
+          </p>
+        )}
+
+        <div
+          ref={split}
+          style={{ '--chat-width': `${chatWidth}%` } as CSSProperties}
+          className={`grid min-h-0 flex-1 lg:grid-cols-[minmax(0,var(--chat-width))_12px_minmax(0,1fr)] ${resizing ? 'select-none' : ''}`}
+        >
+          <section id="builder-chat" aria-label="Builder chat"
+            className={`${mobilePanel === 'Chat' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-[#ead3bd] bg-[#fff8ef] lg:flex`}>
+            <header className="flex shrink-0 items-center gap-2 border-b border-[#edd9c7] px-4 py-4 sm:px-5">
+              <h1 className="min-w-0 truncate font-sans text-lg font-semibold tracking-tight text-[#3c2418]">{name}</h1>
+              <button type="button" onClick={() => setSettingsOpen(!settingsOpen)} aria-expanded={settingsOpen}
+                aria-label="App settings" title="App settings"
+                className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#754626] hover:bg-[#f4e3d1]">
+                <BuilderIcon name="edit" />
+              </button>
+              <span className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#f3dfcb] px-2.5 py-1 text-xs font-semibold text-[#624020]">
+                <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[#a46230]" />
+                {buildStatus === 'SUCCESS' && apk?.source === version?.source ? 'Built' : 'Draft'}
+              </span>
+            </header>
+
+            <div ref={conversation} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-5">
+              {settingsOpen && (
+                <div className="mb-5 space-y-3 rounded-xl border border-[#ead3bd] bg-[#fffaf4] p-4">
+                  <Input label="App name" value={appName} onChange={(event) => setAppName(event.target.value)}
+                    maxLength={100} disabled={!!version || busy} placeholder="My Wally App" className="!py-2 text-sm" />
+                  <Select label="Model" value={provider} onChange={(event) => setProvider(event.target.value as LLMProvider)}
+                    options={[...LLM_PROVIDERS]} disabled={busy} className="!py-2 text-sm" />
+                  <Input label="API key" type="password" autoComplete="off" value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)} disabled={busy} className="!py-2 text-sm" />
+                </div>
+              )}
+              <ol className="space-y-5" aria-live="polite">
+                {messages.map((message, index) => (
+                  <li key={index} className="space-y-3">
+                    <div className="relative ml-10 w-fit max-w-[calc(100%-2.5rem)] rounded-2xl bg-[#f4e1ce] px-4 py-3">
+                      <span className="absolute -left-10 top-1 grid h-8 w-8 place-items-center rounded-full bg-[#efd5bd] text-[#89502d]">
+                        <BuilderIcon name="user" />
+                      </span>
+                      <p className="sr-only">You</p>
+                      <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-[#39271e]">{message.prompt}</p>
+                    </div>
+                    <div className="relative ml-10 w-fit max-w-[calc(100%-2.5rem)] rounded-2xl border border-[#f0dfcf] bg-[#faf0e3] px-4 py-3">
+                      <span className="absolute -left-10 top-1 grid h-8 w-8 place-items-center rounded-full bg-[#a86e45] text-white">
+                        <BuilderIcon name="wally" />
+                      </span>
+                      <p className="sr-only">Wally</p>
+                      <p className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${message.status === 'error' ? 'text-red-800' : 'text-[#523727]'}`}>
+                        {message.status === 'pending' && (
+                          <span aria-hidden="true" className="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-clay-600 border-t-transparent align-middle" />
+                        )}
+                        {message.reply}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+
+            <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }}
+              className="shrink-0 border-t border-[#edd9c7] bg-[#fff7ee] p-3 sm:px-4">
+              {(editingText || unsavedText) && (
+                <p className="mb-2 text-xs text-clay-800">Finish and save your preview text edits to continue.</p>
+              )}
+              <div className="flex items-end gap-2 rounded-2xl border border-[#dcbfa4] bg-[#fffaf4] p-1.5 focus-within:ring-2 focus-within:ring-clay-200 [&>div]:min-w-0 [&>div]:flex-1">
+                <Textarea ref={composerRef} aria-label={version ? 'Request a change' : 'Describe your app'} value={prompt}
+                  onChange={(event) => setPrompt(event.target.value)} maxLength={PROMPT_MAX_LENGTH} rows={2}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault()
+                      void sendPrompt()
+                    }
+                  }}
+                  placeholder={version ? 'Ask Wally to make changes…' : 'Describe the app you want to build…'}
+                  className="!block !border-0 !bg-transparent !px-2 !py-1.5 text-sm !shadow-none !ring-0"
+                />
+                <button type="submit" disabled={!canSend || !prompt.trim()}
+                  aria-label={version ? 'Send' : 'Generate app'} title={version ? 'Send' : 'Generate app'}
+                  className="ml-auto grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#804925] text-white hover:bg-[#6a391f] disabled:cursor-not-allowed disabled:opacity-40">
+                  <BuilderIcon name="send" className="h-5 w-5" />
+                  <span className="sr-only">{version ? 'Send' : 'Generate app'}</span>
+                </button>
               </div>
-              <p className="font-display text-lg text-clay-900">Painting your app…</p>
-              <p className="text-sm text-ink-500 font-serif italic mt-1">
-                Generating, validating, and refining the Flutter code
-              </p>
-            </div>
-          )}
+            </form>
+          </section>
 
-          {step === 'review' && result?.generated_code && (
-            <div className="space-y-4 animate-fade-in">
-              {/* Validation summary */}
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-green-50 border border-green-200 px-3 py-1 text-xs font-medium text-green-700">
-                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                    <path d="M2.5 6.5L4.5 8.5L9.5 3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  Code generated
-                </span>
-                {result.validation?.component_name && (
-                  <span className="rounded-full bg-sand-100 border border-sand-300/60 px-3 py-1 text-xs font-medium text-sand-700">
-                    {result.validation.component_name}
-                  </span>
-                )}
-                {result.attempts > 1 && (
-                  <span className="rounded-full bg-earth-100 border border-earth-300/60 px-3 py-1 text-xs font-medium text-earth-700">
-                    Refined {result.attempts - 1}×
-                  </span>
-                )}
-                {result.validation?.warnings.map((w, i) => (
-                  <span key={`w${i}`} className="rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs text-amber-700">
-                    ⚠ {w}
-                  </span>
+          <div
+            role="separator"
+            aria-label="Resize chat and workspace"
+            aria-controls="builder-chat builder-preview"
+            aria-orientation="vertical"
+            aria-valuemin={MIN_CHAT_WIDTH}
+            aria-valuemax={MAX_CHAT_WIDTH}
+            aria-valuenow={chatWidth}
+            aria-valuetext={`Chat width ${chatWidth}%`}
+            tabIndex={0}
+            title="Drag to resize or use the arrow keys. Double-click to reset."
+            className={`group hidden touch-none cursor-col-resize items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-clay-500 lg:flex ${resizing ? 'bg-clay-200' : 'hover:bg-clay-100'}`}
+            onPointerDown={(event) => {
+              const containerWidth = split.current?.getBoundingClientRect().width
+              if (event.button !== 0 || !containerWidth || drag.current) return
+              drag.current = { pointer: event.pointerId, start: event.clientX, containerWidth, chatWidth }
+              event.currentTarget.setPointerCapture(event.pointerId)
+              event.currentTarget.focus()
+              setResizing(true)
+            }}
+            onPointerMove={(event) => {
+              const start = drag.current
+              if (start?.pointer !== event.pointerId) return
+              resizeChat(start.chatWidth + (event.clientX - start.start) * 100 / start.containerWidth)
+            }}
+            onPointerUp={(event) => finishResize(event.pointerId)}
+            onPointerCancel={(event) => finishResize(event.pointerId)}
+            onLostPointerCapture={(event) => finishResize(event.pointerId)}
+            onDoubleClick={() => resizeChat(DEFAULT_CHAT_WIDTH)}
+            onKeyDown={(event) => {
+              const nextWidth = {
+                ArrowLeft: chatWidth - 2,
+                ArrowRight: chatWidth + 2,
+                Home: MIN_CHAT_WIDTH,
+                End: MAX_CHAT_WIDTH,
+              }[event.key]
+              if (nextWidth === undefined) return
+              event.preventDefault()
+              resizeChat(nextWidth)
+            }}
+          >
+            <span aria-hidden="true" className="h-11 w-1 rounded-full bg-[#c49975] group-hover:bg-[#9b6240]" />
+          </div>
+
+          <section id="builder-preview" aria-label="App workspace"
+            className={`${mobilePanel === 'Workspace' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-[#ead3bd] bg-[#fbf0e4] lg:flex`}>
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#edd9c7] bg-[#fff7ee] px-3 py-3 sm:px-4">
+              <div role="group" aria-label="Workspace view" className="flex gap-1 rounded-2xl bg-[#f3e1cf] p-1">
+                {(['Preview', 'Code'] as const).map((view) => (
+                  <button key={view} type="button" aria-pressed={tab === view}
+                    onClick={() => setTab(view)} className={tabClass(tab === view)}>
+                    <BuilderIcon name={view === 'Preview' ? 'phone' : 'code'} />
+                    {view}
+                  </button>
                 ))}
               </div>
-
-              {error && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 whitespace-pre-line">
-                  {error}
-                </div>
-              )}
-
-              <AppPreview
-                appName={appName}
-                preview={result.preview}
-              />
-
-              {/* Raw Dart code stays hidden by default — the visual preview is the star */}
-              <details className="rounded-xl border border-earth-200 bg-white/60">
-                <summary className="cursor-pointer select-none px-4 py-3 text-sm font-medium text-ink-500 transition-colors hover:text-clay-800">
-                  View generated code (optional)
-                </summary>
-                <pre className="max-h-64 overflow-auto border-t border-earth-200 px-4 py-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-ink-700">
-                  {result.generated_code}
-                </pre>
-              </details>
-
-              <div className="flex gap-3">
-                <button
-                  onClick={handleSaveAndBuild}
-                  disabled={createApp.isPending || createBuild.isPending}
-                  className="watercolor-btn flex-1 disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:translate-y-0"
-                >
-                  {createApp.isPending || createBuild.isPending
-                    ? 'Saving & queueing build…'
-                    : 'Save app & start build'}
-                </button>
-                <button
-                  onClick={() => setStep('form')}
-                  className="px-5 py-3 rounded-full border-2 border-earth-300 text-ink-500 font-medium hover:bg-earth-100 transition-colors"
-                >
-                  Edit prompt
-                </button>
-              </div>
-            </div>
-          )}
-
-          {step === 'build' && (
-            <div className="space-y-4 animate-fade-in">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="font-display text-lg text-clay-900">APK build</p>
-                  <p className="text-xs text-ink-400 mt-0.5">
-                    Build #{build.data?.build_number} · {build.data?.version ?? '1.0.0'} · status updates every 5s
-                  </p>
-                </div>
-                <span
-                  className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-sm font-semibold ${
-                    BUILD_STATUS_COLORS[build.data?.status ?? 'QUEUED'] ?? BUILD_STATUS_COLORS.QUEUED
-                  }`}
-                >
-                  {build.data?.status === 'BUILDING' || build.data?.status === 'QUEUED' ? (
-                    <span className="w-3 h-3 rounded-full border-2 border-current border-t-transparent animate-spin" />
-                  ) : null}
-                  {BUILD_STATUS_LABELS[build.data?.status ?? 'QUEUED'] ?? 'Queued'}
-                </span>
-              </div>
-
-              {/* Progress bar */}
-              {(build.data?.status === 'QUEUED' || build.data?.status === 'BUILDING') && (
-                <div className="h-1.5 rounded-full bg-earth-200 overflow-hidden">
-                  <div className="h-full w-1/3 rounded-full bg-clay-500 animate-pulse" />
-                </div>
-              )}
-
-              {build.data?.status === 'SUCCESS' && buildId && (
-                <div className="rounded-xl bg-green-50 border border-green-200 px-4 py-3 text-sm text-green-800 animate-fade-in">
-                  <p className="font-medium mb-2">Your APK is ready</p>
-                  <a
-                    href={apiClient.getDownloadURL(buildId!)}
-                    download={`${appName.trim() || 'wally-app'}.apk`}
-                    className="inline-flex items-center gap-2 watercolor-btn !py-2.5 !px-5 text-sm"
-                  >
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M8 3v7M5 7l3 3 3-3M3 12.5h10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    Download APK
+              <div className="flex flex-wrap items-center gap-2">
+                {unsavedText && (
+                  <button type="button" onClick={saveText} disabled={busy || editingText}
+                    className="rounded-xl border border-[#dec2a9] bg-[#fffaf4] px-3 py-2 text-sm font-medium text-clay-900 hover:bg-white disabled:opacity-50">
+                    {savingText ? 'Saving…' : 'Save text edits'}
+                  </button>
+                )}
+                {buildStatus === 'SUCCESS' && apk && (
+                  <a href={apiClient.getDownloadURL(apk.id)} download aria-label="Download APK" title="Download APK"
+                    className="grid h-9 w-9 place-items-center rounded-xl text-[#754626] hover:bg-[#f3e1cf]">
+                    <BuilderIcon name="download" className="h-5 w-5" />
                   </a>
-                </div>
-              )}
+                )}
+                <button type="button" onClick={startBuild} disabled={!version || !canSend || building}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#804925] px-3 py-2.5 text-sm font-semibold text-white hover:bg-[#6a391f] disabled:cursor-not-allowed disabled:opacity-45">
+                  <BuilderIcon name="build" />
+                  {createBuild.isPending ? 'Queueing…' : 'Build APK'}
+                </button>
+                <button type="button" aria-label="Close builder" onClick={onClose}
+                  className="hidden h-9 w-9 place-items-center rounded-xl text-[#754626] hover:bg-[#f3e1cf] lg:grid">
+                  <BuilderIcon name="close" />
+                </button>
+              </div>
+            </header>
 
-              {failedBuild && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 animate-fade-in">
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
-                    <p className="font-medium">Build failed</p>
-                    <button
-                      type="button"
-                      onClick={() => startBuild(failedBuild.app_id, failedBuild.version)}
-                      disabled={createBuild.isPending}
-                      className="watercolor-btn !px-4 !py-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed"
-                    >
-                      {createBuild.isPending ? 'Queueing build…' : 'Build again'}
-                    </button>
-                  </div>
-                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-xs">
-                    {logs.data?.error_log || 'No error log available.'}
-                  </pre>
-                </div>
-              )}
+            {apk && (
+              <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#edd9c7] bg-[#fffaf4] px-4 py-2 text-sm">
+                <span className="font-medium text-clay-900">
+                  {apk.source === version?.source ? 'APK build' : 'APK for an earlier version'}
+                </span>
+                <span role="status" className={`rounded-full px-2 py-0.5 text-xs ${BUILD_STATUS_COLORS[buildStatus ?? 'QUEUED']}`}>
+                  {build.error ? 'Status unavailable' : BUILD_STATUS_LABELS[buildStatus ?? 'QUEUED']}
+                </span>
+                {buildStatus === 'FAILED' && (
+                  <details className="text-red-800">
+                    <summary className="cursor-pointer">Build log</summary>
+                    <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words text-xs">
+                      {logs.data?.error_log || 'Loading the build log…'}
+                    </pre>
+                  </details>
+                )}
+              </div>
+            )}
 
-              {error && (
-                <div className="rounded-xl bg-red-50 border border-red-200 px-4 py-3 text-sm text-red-700 whitespace-pre-line">
-                  {error}
-                </div>
+            <div className="relative isolate flex min-h-0 flex-1 flex-col overflow-hidden bg-[radial-gradient(ellipse_at_48%_30%,#fff8ef_5%,#faeddf_72%,#f7e5d4_100%)] before:pointer-events-none before:absolute before:-bottom-[24%] before:-left-[16%] before:-z-10 before:h-[48%] before:w-[85%] before:rotate-[16deg] before:rounded-[50%] before:bg-[#efd7c1] after:pointer-events-none after:absolute after:-bottom-[25%] after:-right-[28%] after:-z-10 after:h-[55%] after:w-[94%] after:-rotate-[18deg] after:rounded-[50%] after:bg-[#efd7c1]/70">
+              {tab === 'Preview' && (publishing || sending) && (
+                <p role="status" className="grid min-h-0 flex-1 place-items-center px-6 text-center text-sm text-clay-800">
+                  {previewProgress || (version ? 'Preparing your update…' : 'Generating your app…')}
+                </p>
               )}
-
-              <button
-                type="button"
-                onClick={reset}
-                disabled={createBuild.isPending}
-                className="px-5 py-3 rounded-full border-2 border-earth-300 text-ink-500 font-medium hover:bg-earth-100 transition-colors disabled:opacity-60"
-              >
-                Build another app
-              </button>
+              <div hidden={tab !== 'Preview' || publishing || !!sending}
+                className={`min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
+                {version ? (
+                  <FlutterPreview preview={preview} submissionError={previewError?.message} deviceFrame
+                    onRetry={previewError instanceof APIError && previewError.status === 422 ? undefined : retryPreview}
+                    onTextChange={savingText ? undefined : changePreviewText} onEditingChange={setEditingText} />
+                ) : (
+                  <p className="py-12 text-center text-sm text-clay-800">Your app preview will appear here.</p>
+                )}
+              </div>
+              <div hidden={tab !== 'Code'} className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
+                {version ? (
+                  <ProjectSourceView appId={version.appId} source={version.source}
+                    buildId={apk?.id} buildMatchesSource={apk?.source === version.source}
+                    buildReady={buildStatus === 'SUCCESS'} active={tab === 'Code'} />
+                ) : (
+                  <p className="py-12 text-center text-sm text-clay-800">Your generated Dart code will appear here.</p>
+                )}
+              </div>
             </div>
-          )}
+          </section>
         </div>
       </div>
     </div>

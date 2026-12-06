@@ -2,8 +2,11 @@ import { API_BASE_URL } from '../constants'
 import type {
   GenerateRequest,
   GenerationResponse,
+  FlutterProject,
+  PreviewTextRange,
   CreateAppRequest,
   RefineAppRequest,
+  SaveAppSourceRequest,
   BuildRequest,
   App,
   Build,
@@ -14,7 +17,7 @@ type GenerationJob = {
   result: GenerationResponse | null
 }
 
-class APIError extends Error {
+export class APIError extends Error {
   constructor(message: string, readonly status?: number) {
     super(message)
   }
@@ -116,6 +119,36 @@ class APIClient {
     }
   }
 
+  async createPreview(request: {
+    app_name: string
+    generated_code: string
+    provider?: string
+    api_key?: string
+  }): Promise<{ id: string }> {
+    return this.request('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(8000),
+    })
+  }
+
+  async getPreview(id: string): Promise<{
+    status: 'pending' | 'ready' | 'unavailable'
+    message?: string | null
+    text_ranges?: PreviewTextRange[] | null
+    generated_code?: string | null
+    can_retry?: boolean
+  }> {
+    return this.request(`/api/previews/${id}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    })
+  }
+
+  getPreviewURL(id: string): string {
+    return `${this.baseURL}/api/previews/${id}/index.html`
+  }
+
   // App endpoints
   async createApp(request: CreateAppRequest): Promise<App> {
     return this.request<App>('/api/apps', {
@@ -132,8 +165,19 @@ class APIClient {
     return this.request<App>(`/api/apps/${appId}`)
   }
 
+  async getAppProject(appId: string): Promise<FlutterProject> {
+    return this.request(`/api/apps/${appId}/project`, { cache: 'no-store' })
+  }
+
   async refineApp(appId: string, request: RefineAppRequest): Promise<GenerationResponse> {
     return this.request<GenerationResponse>(`/api/apps/${appId}/refine`, {
+      method: 'PUT',
+      body: JSON.stringify(request),
+    })
+  }
+
+  async saveAppSource(appId: string, request: SaveAppSourceRequest): Promise<App> {
+    return this.request(`/api/apps/${appId}/source`, {
       method: 'PUT',
       body: JSON.stringify(request),
     })
@@ -155,6 +199,10 @@ class APIClient {
 
   async getBuild(buildId: string): Promise<Build> {
     return this.request<Build>(`/api/builds/${buildId}`)
+  }
+
+  async getBuildProject(buildId: string): Promise<FlutterProject> {
+    return this.request(`/api/builds/${buildId}/project`, { cache: 'no-store' })
   }
 
   async getBuildLogs(buildId: string): Promise<{ build_log: string; error_log: string }> {

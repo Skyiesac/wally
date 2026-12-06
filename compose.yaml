@@ -55,7 +55,6 @@ services:
 
   worker:
     <<: *backend
-    profiles: [apk, full]
     build:
       context: ./backend
       target: worker

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 from datetime import datetime
 
 
@@ -16,14 +16,22 @@ class CreateAppRequest(BaseModel):
     description: str = Field(default="")
     prompt: str
     generated_code: str
+    original_generated_code: str | None = None
     component_name: str
     user_id: str
 
 
 class RefineAppRequest(BaseModel):
-    refinement_prompt: str = Field(..., min_length=10, max_length=2000)
+    refinement_prompt: str = Field(..., min_length=1, max_length=2000)
     provider: str = Field(default="openai")
     api_key: str
+    save: bool = True
+
+
+class SaveAppSourceRequest(BaseModel):
+    base_source: str
+    generated_code: str
+    prompt: str = Field(min_length=1, max_length=2000)
 
 
 class BuildRequest(BaseModel):
@@ -46,7 +54,6 @@ class GenerationResponse(BaseModel):
     success: bool
     generated_code: Optional[str]
     validation: Optional[ValidationResponse]
-    preview: Optional[Dict[str, Any]] = None
     attempts: int
     errors: List[str]
 

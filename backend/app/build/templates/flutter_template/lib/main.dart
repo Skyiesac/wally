@@ -13,6 +13,7 @@ class GeneratedApp extends StatelessWidget {
     return MaterialApp(
       title: '{{APP_NAME}}',
       theme: ThemeData(
+        platform: TargetPlatform.android,
         primarySwatch: Colors.blue,
       ),
       home: const GeneratedWidget(),

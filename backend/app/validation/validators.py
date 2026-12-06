@@ -23,7 +23,7 @@ COMMENT_OR_STRING_PATTERN = re.compile(
 )
 DART_NORMALIZATION_PATTERN = re.compile(
     r"(?<![\w.])(?P<value>[A-Za-z_]\w*)\s*>=\s*(?:'0'|\"0\")\s*&&\s*(?P=value)\s*<=\s*(?:'9'|\"9\")"
-    r"|(?P<slate>\bColors\.slate\b)|'''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\""
+    r"|(?P<color>\bColors\.(?:slate|black800)\b)|'''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\""
     rf"|{COMMENT_OR_STRING_PATTERN.pattern}",
     COMMENT_OR_STRING_PATTERN.flags,
 )
@@ -32,8 +32,8 @@ DART_NORMALIZATION_PATTERN = re.compile(
 def normalize_generated_dart(code: str) -> str:
     """Normalize common invalid Dart idioms in generated source."""
     def replace(match: re.Match[str]) -> str:
-        if match.group("slate"):
-            return "Colors.blueGrey"
+        if match.group("color"):
+            return {"Colors.slate": "Colors.blueGrey", "Colors.black800": "Colors.black87"}[match.group()]
         value = match.group("value")
         if value is None:
             return match.group()

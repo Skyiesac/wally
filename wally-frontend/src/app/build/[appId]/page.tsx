@@ -6,6 +6,7 @@ import { useApp, useCreateBuild, useBuild } from '@/lib/api/hooks'
 import { useAppStore } from '@/store/useAppStore'
 import { Card } from '@/components/ui/Card'
 import { Button } from '@/components/ui/Button'
+import { FlutterPreview, useFlutterPreview } from '@/components/generator/FlutterPreview'
 import { BuildProgress } from './components/BuildProgress'
 import { BuildLogs } from './components/BuildLogs'
 import { DownloadButton } from './components/DownloadButton'
@@ -23,6 +24,7 @@ export default function BuildPage() {
   const { data: app, isLoading: appLoading } = useApp(appId)
   const createBuild = useCreateBuild()
   const { data: build } = useBuild(activeBuildId)
+  const preview = useFlutterPreview(build?.status === 'SUCCESS' ? build.id : undefined)
 
   const [showLogs, setShowLogs] = useState(true)
 
@@ -210,6 +212,10 @@ export default function BuildPage() {
                   </div>
                 </Card>
               </motion.div>
+            )}
+
+            {build?.status === 'SUCCESS' && (
+              <FlutterPreview preview={preview} finalBuild />
             )}
 
             {build?.status === 'FAILED' && (

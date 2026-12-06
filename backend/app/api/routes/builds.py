@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -7,13 +9,13 @@ from kombu.exceptions import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.schemas import BuildRequest, BuildResponse
-from app.build.template_manager import FLUTTER_TEMPLATE_DIR, ProjectConfig, TemplateManager
+from app.build.project_source import ProjectSource, app_project_config, project_source_key
+from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.config import settings
 from app.database import get_db
 from app.models.app_models import App, Build, BuildStatus, User
 from app.storage.providers import LocalStorageProvider, get_storage_provider
 from app.tasks.build_tasks import build_apk
-from app.validation.validators import validate_dart_code
 
 router = APIRouter(prefix="/api/builds", tags=["builds"])
 
@@ -35,40 +37,22 @@ async def create_build(
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
 
-    component_name = validate_dart_code(app.generated_code).component_name
-    if component_name is None:
-        raise HTTPException(
-            status_code=422,
-            detail="Generated code has no widget class",
-        )
+    try:
+        config = app_project_config(db, app, request.version)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
     build_id = str(uuid.uuid4())
-    latest = (
-        db.query(Build)
-        .filter(Build.app_id == app.id)
-        .order_by(Build.build_number.desc())
-        .first()
-    )
-    build_number = (latest.build_number + 1) if latest is not None else 1
     build = Build(
         id=build_id,
         app_id=app.id,
         user_id=request.user_id,
         status=BuildStatus.PENDING,
         version=request.version,
-        build_number=build_number,
+        build_number=config.build_number,
         queued_at=datetime.utcnow(),
     )
     project_dir = f"/tmp/builds/{build_id}"
-    config = ProjectConfig(
-        app_name=app.name,
-        package_name=app.package_name,
-        description=app.description or "",
-        generated_code=app.generated_code,
-        component_name=component_name,
-        version=request.version,
-        build_number=build_number,
-    )
     template_manager = TemplateManager(FLUTTER_TEMPLATE_DIR)
     template_manager.prepare_project(config, project_dir)
 
@@ -161,3 +145,18 @@ async def get_build_logs(build_id: str, db: Session = Depends(get_db)):
     if build is None:
         raise HTTPException(status_code=404, detail="Build not found")
     return {"build_log": build.build_log, "error_log": build.error_log}
+
+
+@router.get("/{build_id}/project", response_model=ProjectSource)
+async def get_build_project(build_id: str, db: Session = Depends(get_db)):
+    build = db.get(Build, build_id)
+    if build is None or build.status != BuildStatus.SUCCESS or not build.apk_path:
+        raise HTTPException(status_code=404, detail="No completed APK build was found.")
+    storage = get_storage_provider()
+    with TemporaryDirectory(prefix="wally-build-source-") as directory:
+        path = Path(directory) / "project-source.json"
+        try:
+            await storage.download_file(project_source_key(build.id), str(path))
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Project source was not saved for this APK.") from None
+        return ProjectSource.model_validate_json(path.read_bytes())

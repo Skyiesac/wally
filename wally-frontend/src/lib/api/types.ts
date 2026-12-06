@@ -19,36 +19,6 @@ export interface GenerationResponse {
   success: boolean
   generated_code: string | null
   validation: ValidationResult | null
-  preview?: {
-    app_name: string
-    theme?: {
-      primary_color?: string
-      accent_color?: string
-      background_color?: string
-      surface_color?: string
-      text_color?: string
-    }
-    screens: Array<{
-      id: string
-      title: string
-      subtitle?: string
-      elements: Array<{
-        id: string
-        type: 'heading' | 'text' | 'stat' | 'list' | 'input' | 'progress' | 'image' | 'button'
-        label: string
-        value?: string
-        items?: string[]
-        action_id?: string
-      }>
-      actions: Array<{
-        id: string
-        label: string
-        effect: 'navigate' | 'append' | 'toggle' | 'increment' | 'decrement'
-        target: string
-        input_id?: string
-      }>
-    }>
-  } | null
   attempts: number
   errors: string[]
 }
@@ -84,14 +54,33 @@ export interface CreateAppRequest {
   description: string
   prompt: string
   generated_code: string
+  original_generated_code?: string
   component_name: string
   user_id: string
+}
+
+export interface PreviewTextRange {
+  start: number
+  end: number
+  value: string
+}
+
+export interface FlutterProject {
+  files: { path: string; text: string | null; base64: string | null }[]
+  apk_entries: string[] | null
 }
 
 export interface RefineAppRequest {
   refinement_prompt: string
   provider: LLMProvider
   api_key: string
+  save?: boolean
+}
+
+export interface SaveAppSourceRequest {
+  base_source: string
+  generated_code: string
+  prompt: string
 }
 
 export interface BuildRequest {

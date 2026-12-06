@@ -113,10 +113,10 @@ cgroups        - Container resource limits
 ```
 ## Installation
 
-Start the API, PostgreSQL, and Redis from the repository root:
+Start the API, Flutter worker, PostgreSQL, and Redis from the repository root:
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 Install the frontend dependencies,(if run without docker):
@@ -129,13 +129,7 @@ npm run dev
 
 Open Wally and enter your provider API key in the app. [Open Wally](http://localhost:3000)
 
-To compile APKs, start the Flutter worker from the repository root:
-
-```bash
-docker compose --profile apk up -d
-```
-
-The API and worker read the same backend source from the checkout. After changing backend code, restart them with `docker compose --profile apk restart api worker`.
+The API and worker read the same backend source from the checkout. After changing backend code, restart them with `docker compose restart api worker`.
 
 # Contributing
 

@@ -1,16 +1,20 @@
 from datetime import datetime
 import uuid
+from tempfile import TemporaryDirectory
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.routes.generation import to_generation_response
-from app.api.schemas import AppResponse, CreateAppRequest, GenerationResponse, RefineAppRequest
-from app.build.template_manager import TemplateManager
+from app.api.schemas import AppResponse, CreateAppRequest, GenerationResponse, RefineAppRequest, SaveAppSourceRequest
+from app.build.project_source import ProjectSource, app_project_config, read_project_source
+from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.database import get_db
 from app.generation.orchestrator import GenerationOrchestrator, GenerationRequest as GenRequest
 from app.models.app_models import App, AppVersion, Build, User
+from app.validation.validators import validate_dart_code
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
 
@@ -31,11 +35,24 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
         package_name=TemplateManager.sanitize_package_name(app_id),
     )
     db.add(app)
+    original_code = request.original_generated_code
+    if original_code is not None and original_code != request.generated_code:
+        db.add(
+            AppVersion(
+                id=str(uuid.uuid4()),
+                app_id=app.id,
+                version_number=1,
+                prompt=request.prompt,
+                generated_code=original_code,
+            )
+        )
+    else:
+        original_code = None
     db.add(
         AppVersion(
             id=str(uuid.uuid4()),
             app_id=app.id,
-            version_number=1,
+            version_number=2 if original_code is not None else 1,
             prompt=request.prompt,
             generated_code=request.generated_code,
         )
@@ -65,14 +82,60 @@ async def get_app(app_id: str, db: Session = Depends(get_db)):
     return app
 
 
+@router.get("/{app_id}/project", response_model=ProjectSource)
+def get_app_project(app_id: str, db: Session = Depends(get_db)):
+    app = db.get(App, app_id)
+    if app is None:
+        raise HTTPException(status_code=404, detail="App not found")
+    try:
+        config = app_project_config(db, app, "1.0.0")
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    with TemporaryDirectory(prefix="wally-project-") as project:
+        TemplateManager(FLUTTER_TEMPLATE_DIR).prepare_project(config, project)
+        return read_project_source(project)
+
+
+def save_app_source(db: Session, app_id: str, base_source: str, code: str, prompt: str) -> App:
+    app = db.scalar(select(App).where(App.id == app_id).with_for_update().execution_options(populate_existing=True))
+    if app is None:
+        raise HTTPException(status_code=404, detail="App not found")
+    if app.generated_code == code:
+        return app
+    if app.generated_code != base_source:
+        raise HTTPException(status_code=409, detail="This app was updated elsewhere. Your changes could not be saved.")
+
+    last_version = db.scalar(select(func.max(AppVersion.version_number)).where(AppVersion.app_id == app_id))
+    app.generated_code = code
+    app.updated_at = datetime.utcnow()
+    db.add(AppVersion(
+        id=str(uuid.uuid4()),
+        app_id=app.id,
+        version_number=(last_version or 0) + 1,
+        prompt=prompt,
+        generated_code=code,
+    ))
+    db.commit()
+    return app
+
+
+@router.put("/{app_id}/source", response_model=AppResponse)
+def update_app_source(app_id: str, request: SaveAppSourceRequest, db: Session = Depends(get_db)):
+    validation = validate_dart_code(request.generated_code)
+    if not validation.is_valid:
+        raise HTTPException(status_code=422, detail="Wally couldn’t save this version of the generated app.")
+    return save_app_source(db, app_id, request.base_source, request.generated_code, request.prompt)
+
+
 @router.put("/{app_id}/refine", response_model=GenerationResponse)
 async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depends(get_db)):
     """Refine existing app."""
     app = db.query(App).filter(App.id == app_id).first()
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
+    base_source = app.generated_code
     combined_prompt = (
-        f"Modify this Flutter code:\n{app.generated_code}\n\n"
+        f"Modify this Flutter code:\n{base_source}\n\n"
         f"User request: {request.refinement_prompt}"
     )
     orchestrator = GenerationOrchestrator()
@@ -82,22 +145,8 @@ async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depen
         api_key=request.api_key,
     )
     result = await orchestrator.generate(gen_request)
-    if result.success and result.generated_code is not None:
-        app.generated_code = result.generated_code
-        app.updated_at = datetime.utcnow()
-        version_count = (
-            db.query(AppVersion).filter(AppVersion.app_id == app.id).count()
-        )
-        db.add(
-            AppVersion(
-                id=str(uuid.uuid4()),
-                app_id=app.id,
-                version_number=version_count + 1,
-                prompt=combined_prompt,
-                generated_code=result.generated_code,
-            )
-        )
-        db.commit()
+    if request.save and result.success and result.generated_code is not None:
+        save_app_source(db, app_id, base_source, result.generated_code, combined_prompt)
     return to_generation_response(result)
 
 

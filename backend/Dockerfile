@@ -21,6 +21,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     PUB_CACHE=/root/.pub-cache
 WORKDIR /app
 RUN sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+RUN flutter precache --web
 COPY requirements.txt .
 RUN uv venv --python 3.14 /opt/venv \
     && uv pip install --no-cache --python /opt/venv/bin/python -r requirements.txt

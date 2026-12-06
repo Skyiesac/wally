@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flutter preview</title>
+  <script>
+    window.wallyPreviewTextChanged = (start, value) => {
+      window.parent.postMessage({ type: 'wally-preview-text', start, value }, '*');
+    };
+    window.addEventListener('message', (event) => {
+      if (event.source === window.parent && event.data?.type === 'wally-preview-text-command') {
+        window.wallyPreviewTextCommand?.(event.data.command);
+      }
+    });
+    window.addEventListener('flutter-first-frame', () => {
+      window.parent.postMessage('wally-flutter-preview-ready', '*');
+    }, { once: true });
+  </script>
+  <script src="flutter_bootstrap.js" async></script>
+</head>
+<body></body>
+</html>

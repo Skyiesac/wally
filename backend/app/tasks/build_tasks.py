@@ -1,18 +1,22 @@
 import asyncio
 import json
-from datetime import datetime
+import logging
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Awaitable, Callable
 
 from celery import Task
 from celery.exceptions import Retry
 
-from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
+from app.build.project_source import project_source_key, read_project_source
+from app.build.template_manager import FLUTTER_TEMPLATE_DIR, GENERATED_WRAPPER, TemplateManager
 from app.database import SessionLocal
 from app.llm.prompts import BUILD_REPAIR_SYSTEM_PROMPT
 from app.llm.providers import get_provider
@@ -28,6 +32,10 @@ FLUTTER_BUILD_COMMAND = (
     " && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib"
     " && flutter build apk --release --no-pub"
 )
+PREVIEW_ROOT = Path("/tmp/builds/.previews")
+PREVIEW_TIMEOUT = 180
+PREVIEW_TTL = 3600
+logger = logging.getLogger(__name__)
 
 
 class DatabaseTask(Task):
@@ -71,6 +79,7 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
 
     project_dir = None
     retrying = False
+    preview_owns_project = False
     try:
         project_dir = _prepare_build_directory(build_id)
         result = _run_flutter_build(build_id, project_dir)
@@ -78,7 +87,6 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
             repair_result = _attempt_ai_build_repair(
                 build_id=build_id,
                 project_dir=project_dir,
-                app_code=build.app.generated_code,
                 build_output=f"{result.get('log', '')}\n{result.get('error', '')}",
                 ai_provider=ai_provider,
                 ai_api_key=ai_api_key,
@@ -89,14 +97,30 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
             storage = get_storage_provider()
             remote_key = f"builds/{build_id}/app-release.apk"
             _run_async(lambda: storage.upload_file(result["apk_path"], remote_key))
+            try:
+                project_source = read_project_source(project_dir, result["apk_path"])
+                with TemporaryDirectory(prefix="wally-build-source-") as directory:
+                    snapshot = Path(directory) / "project-source.json"
+                    snapshot.write_text(project_source.model_dump_json(exclude_none=True))
+                    _run_async(lambda: storage.upload_file(str(snapshot), project_source_key(build_id)))
+            except Exception:
+                logger.exception("Could not save project source for APK %s", build_id)
             build.status = BuildStatus.SUCCESS
             build.apk_path = remote_key
             build.apk_size = result["apk_size"]
             build.completed_at = datetime.utcnow()
+            preview_staged = False
+            try:
+                stage_preview(build_id)
+                preview_staged = True
+            except OSError:
+                logger.exception("Could not stage Flutter preview for build %s", build_id)
             self.db.commit()
             _fire_and_forget(
                 lambda: _notify_build_complete(build_id, build.user_id)
             )
+            if preview_staged:
+                preview_owns_project = _queue_build_preview(build_id, result["runner"])
         else:
             raise FlutterBuildError(_compiler_error_summary(result["error"]))
     except Exception as e:
@@ -129,11 +153,201 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
             )
         )
     finally:
-        if project_dir is not None and not retrying:
+        if project_dir is not None and not retrying and not preview_owns_project:
             shutil.rmtree(project_dir, ignore_errors=True)
         self.db.commit()
 
+    if preview_owns_project and not settings.use_build_worker:
+        render_preview.run(build_id, build_runner=result["runner"])
+
     return {"build_id": build_id, "status": build.status.value}
+
+
+def stage_preview(preview_id: str) -> None:
+    preview = PREVIEW_ROOT / preview_id
+    PREVIEW_ROOT.mkdir(parents=True, exist_ok=True)
+    cutoff = time.time() - PREVIEW_TTL
+    for entry in PREVIEW_ROOT.iterdir():
+        if entry == preview:
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except FileNotFoundError:
+            pass
+    preview.mkdir(exist_ok=True)
+
+
+def _queue_build_preview(build_id: str, runner: str) -> bool:
+    """Transfer the compiled project's directory to the preview task."""
+    try:
+        if settings.use_build_worker:
+            render_preview.apply_async(args=(build_id,), kwargs={"build_runner": runner}, retry=False)
+        return True
+    except Exception:
+        shutil.rmtree(PREVIEW_ROOT / build_id, ignore_errors=True)
+        logger.exception("Could not queue Flutter preview for build %s", build_id)
+        return False
+
+
+@celery_app.task
+def render_preview(
+    preview_id: str,
+    build_runner: str | None = None,
+    ai_provider: str | None = None,
+    ai_api_key: str | None = None,
+) -> None:
+    """Compile the staged Flutter app for the browser and publish it atomically."""
+    project = Path("/tmp/builds") / preview_id
+    preview = PREVIEW_ROOT / preview_id
+    if (preview / "web" / "index.html").is_file():
+        return
+    failure = "service"
+    try:
+        if not preview.is_dir():
+            return
+        (preview / "rendering").touch()
+        # A final preview uses the package config and lockfile from the APK build.
+        # The draft project resolves its own dependencies before compiling.
+        command = "flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none"
+        runner = build_runner or settings.BUILD_RUNNER
+        draft = build_runner is None
+        source_path = project / ".wally-source"
+        submitted_source = source_path.read_text() if draft else None
+        reviewed_source = (
+            normalize_generated_dart(submitted_source) if submitted_source is not None else None
+        )
+        if reviewed_source != submitted_source:
+            source_path.write_text(reviewed_source)
+        if runner == "local":
+            if draft:
+                _run_preview_command(["flutter", "pub", "get"], project)
+            cmd = ["sh", "-c", command]
+        else:
+            prefix = ["sudo", "-n"] if runner == "sudo-docker" else []
+            if draft:
+                _run_preview_command([*prefix, *_docker_build_command(str(project), "flutter pub get")], project)
+            cmd = [*prefix, *_docker_build_command(str(project), command)]
+        try:
+            _compile_preview(cmd, project, draft and runner == "local", preview_id)
+        except subprocess.CalledProcessError as error:
+            diagnostics = _dart_compiler_diagnostics(error.output or "")
+            if not draft or reviewed_source is None or not any(
+                "lib/generated_app.dart:" in line for line in diagnostics
+            ):
+                raise
+            failure = "code"
+            (preview / "repairing").touch()
+            repaired_source = _repair_preview_source(
+                reviewed_source, "\n".join(diagnostics), ai_provider, ai_api_key,
+            )
+            if repaired_source is None:
+                raise
+            reviewed_source, component_name = repaired_source
+            TemplateManager(FLUTTER_TEMPLATE_DIR).write_generated_widget(
+                str(project), reviewed_source, component_name,
+            )
+            source_path.write_text(reviewed_source)
+            shutil.rmtree(project / "build" / "web", ignore_errors=True)
+            _compile_preview(cmd, project, runner == "local", preview_id)
+        web = project / "build" / "web"
+        if not (web / "index.html").is_file():
+            raise FileNotFoundError("Flutter did not produce a web entry point")
+        if reviewed_source is not None and reviewed_source != submitted_source:
+            (preview / "reviewed.dart").write_text(reviewed_source)
+        web.rename(preview / "web")
+    except Exception as error:
+        logger.warning("Flutter preview %s failed: %s", preview_id, error)
+        if isinstance(error, subprocess.CalledProcessError) and error.output:
+            logger.warning("Flutter preview compiler output:\n%s", _compiler_error_summary(error.output)[:2500])
+        if isinstance(error, subprocess.TimeoutExpired):
+            failure = "timeout"
+        (preview / "failure").write_text(failure)
+    finally:
+        shutil.rmtree(project, ignore_errors=True)
+
+
+def _compile_preview(cmd: list[str], project: Path, editable: bool, preview_id: str) -> None:
+    original = _instrument_preview_text(project) if editable else None
+    try:
+        _run_preview_command(cmd, project)
+    except subprocess.CalledProcessError:
+        if original is None:
+            raise
+        logger.warning("Retrying Flutter preview %s without text editing", preview_id)
+        (project / "lib" / "generated_app.dart").write_bytes(original)
+        (project / "lib" / "wally_preview_text.dart").unlink()
+        (project / "web" / "wally-text-ranges.json").unlink()
+        shutil.rmtree(project / "build" / "web", ignore_errors=True)
+        _run_preview_command(cmd, project)
+
+
+def _repair_preview_source(
+    source: str, diagnostics: str, ai_provider: str | None, ai_api_key: str | None,
+) -> tuple[str, str] | None:
+    provider_name = ai_provider or settings.DEFAULT_LLM_PROVIDER
+    api_key = ai_api_key or _api_key_for_provider(provider_name)
+    if not api_key:
+        return None
+    prompt = (
+        f"Generated widget code:\n{source}\n\n"
+        f"Flutter Web compiler errors:\n{diagnostics[:4500]}\n\n"
+        "Return a replacement widget that fixes the compiler errors and preserves the app's "
+        "functionality and design. Return give_up if a code-only fix is not possible."
+    )
+    try:
+        plan = _request_build_repair(provider_name, api_key, prompt, timeout=60)
+        if plan["action"] == "replace_generated_code":
+            code = normalize_generated_dart(plan["generated_code"])
+            validation = validate_dart_code(code)
+            if code != source and validation.is_valid and validation.component_name:
+                return code, validation.component_name
+    except Exception as error:
+        logger.warning("Flutter preview repair request failed (%s)", type(error).__name__)
+    return None
+
+
+def _run_preview_command(cmd: list[str], project: Path, timeout: int = PREVIEW_TIMEOUT) -> None:
+    subprocess.run(
+        cmd, cwd=project, check=True, timeout=timeout,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def _instrument_preview_text(project: Path) -> bytes | None:
+    if not (project / ".wally-source").is_file():
+        return None
+    flutter = shutil.which("flutter")
+    if flutter is None:
+        return None
+    sdk = Path(flutter).resolve().parent.parent
+    package_config = sdk / "packages/flutter_tools/.dart_tool/package_config.json"
+    if not package_config.is_file():
+        return None
+    scripts = Path(FLUTTER_TEMPLATE_DIR).parent.parent
+    try:
+        _run_preview_command(
+            [
+                str(sdk / "bin/dart"), f"--packages={package_config}",
+                str(scripts / "instrument_preview_text.dart"), str(project), str(sdk),
+                str(Path(FLUTTER_TEMPLATE_DIR) / "lib/generated_app.dart.template"),
+            ],
+            project,
+            timeout=90,
+        )
+        instrumented = project / ".wally-instrumented"
+        if not instrumented.is_file():
+            return None
+        generated = project / "lib" / "generated_app.dart"
+        original = generated.read_bytes()
+        shutil.copyfile(scripts / "wally_preview_text.dart", project / "lib/wally_preview_text.dart")
+        (project / ".wally-text-ranges").rename(project / "web/wally-text-ranges.json")
+        instrumented.replace(generated)
+        return original
+    except (OSError, subprocess.SubprocessError) as error:
+        (project / "web/wally-text-ranges.json").unlink(missing_ok=True)
+        logger.warning("Could not map Flutter preview text: %s", getattr(error, "output", None) or error)
+        return None
 
 
 def _run_async(coro_factory: Callable[[], Awaitable[None]]) -> None:
@@ -198,7 +412,7 @@ def _run_flutter_build(build_id: str, project_dir: str) -> dict:
         command = ["sh", "-c", FLUTTER_BUILD_COMMAND]
         _append_build_log(build_id, "Starting APK build with the worker’s Flutter SDK.\n")
         result = _run_logged_command(build_id, command, cwd=project_dir, timeout=settings.BUILD_TIMEOUT)
-        return _flutter_build_result(result, project_dir, result.stdout)
+        return _flutter_build_result(result, project_dir, result.stdout, "local")
 
     """Run Flutter build in Docker container."""
     cmd = _docker_build_command(project_dir)
@@ -208,6 +422,7 @@ def _run_flutter_build(build_id: str, project_dir: str) -> dict:
         f"Command: {' '.join(cmd)}\n",
     )
     result = _run_logged_command(build_id, cmd)
+    runner = "docker"
     combined_log = result.stdout
     if result.returncode != 0 and "permission denied" in result.stderr.lower():
         sudo_cmd = ["sudo", "-n", *cmd]
@@ -217,6 +432,7 @@ def _run_flutter_build(build_id: str, project_dir: str) -> dict:
             f"Command: {' '.join(sudo_cmd)}\n",
         )
         result = _run_logged_command(build_id, sudo_cmd)
+        runner = "sudo-docker"
         combined_log += result.stdout
     if result.returncode != 0 and _local_flutter_available():
         local_cmd = ["sh", "-c", FLUTTER_BUILD_COMMAND]
@@ -226,42 +442,45 @@ def _run_flutter_build(build_id: str, project_dir: str) -> dict:
             f"Command: {' '.join(local_cmd)}\n",
         )
         result = _run_logged_command(build_id, local_cmd, cwd=project_dir)
+        runner = "local"
         combined_log += result.stdout
-    return _flutter_build_result(result, project_dir, combined_log)
+    return _flutter_build_result(result, project_dir, combined_log, runner)
 
 
-def _flutter_build_result(result: subprocess.CompletedProcess, project_dir: str, log: str) -> dict:
+def _flutter_build_result(result: subprocess.CompletedProcess, project_dir: str, log: str, runner: str) -> dict:
     if result.returncode == 0:
         apk_path = f"{project_dir}/build/app/outputs/flutter-apk/app-release.apk"
         size = os.path.getsize(apk_path)
-        return {"success": True, "apk_path": apk_path, "apk_size": size, "log": log}
+        return {"success": True, "apk_path": apk_path, "apk_size": size, "log": log, "runner": runner}
     return {"success": False, "error": result.stderr, "log": log}
 
 
+def _dart_compiler_diagnostics(output: str) -> list[str]:
+    return list(dict.fromkeys(match.group().replace("\n", " ").strip() for match in re.finditer(
+        r"^[ \t]*(?:error[ \t]+•[^\n]+|[^\n]+\.dart:\d+:\d+:[ \t]*(?:\n[ \t]*)?Error:[^\n]*)",
+        output,
+        re.MULTILINE,
+    )))
+
+
 def _compiler_error_summary(output: str) -> str:
-    diagnostics = [
-        line.strip()
-        for line in output.splitlines()
-        if re.search(r"^\s*error\s+•|\.dart:\d+:\d+:\s*Error:", line)
-    ]
-    return "\n".join(dict.fromkeys(diagnostics)) if diagnostics else output
+    return "\n".join(_dart_compiler_diagnostics(output)) or output
 
 
-def _docker_build_command(project_dir: str) -> list[str]:
+def _docker_build_command(project_dir: str, command: str = FLUTTER_BUILD_COMMAND) -> list[str]:
     return [
         "docker", "run", "--rm",
         "-v", f"{project_dir}:/workspace",
         "-w", "/workspace",
         "ghcr.io/cirruslabs/flutter:3.16.0",
         "sh", "-c",
-        FLUTTER_BUILD_COMMAND,
+        command,
     ]
 
 
 def _attempt_ai_build_repair(
     build_id: str,
     project_dir: str,
-    app_code: str,
     build_output: str,
     ai_provider: str | None,
     ai_api_key: str | None,
@@ -277,6 +496,8 @@ def _attempt_ai_build_repair(
         return None
 
     _append_build_log(build_id, "\nBuild failed. Asking AI for one focused repair...\n")
+    staged_source = (Path(project_dir) / "lib" / "generated_app.dart").read_text()
+    app_code = staged_source.rpartition(GENERATED_WRAPPER)[0] or staged_source
     prompt = (
         "Flutter project file: lib/generated_app.dart\n\n"
         "Generated widget code:\n"
@@ -286,14 +507,7 @@ def _attempt_ai_build_repair(
         "Return the JSON repair plan now."
     )
     try:
-        provider = get_provider(
-            provider_name,
-            api_key,
-            temperature=0.1,
-            max_tokens=min(settings.LLM_MAX_TOKENS, 8192),
-        )
-        raw = asyncio.run(provider.generate(prompt, BUILD_REPAIR_SYSTEM_PROMPT))
-        plan = _parse_repair_plan(raw)
+        plan = _request_build_repair(provider_name, api_key, prompt)
         _append_build_log(build_id, f"AI repair reason: {plan.get('reason', 'No reason provided')}\n")
         if plan["action"] == "replace_generated_code":
             return _apply_ai_code_repair(build_id, project_dir, plan["generated_code"])
@@ -306,6 +520,21 @@ def _attempt_ai_build_repair(
         detail = f"HTTP {status}" if isinstance(status, int) else type(e).__name__
         _append_build_log(build_id, f"AI repair failed ({detail}).\n", error=True)
     return None
+
+
+def _request_build_repair(
+    provider_name: str, api_key: str, prompt: str, timeout: int | None = None,
+) -> dict:
+    async def generate() -> str:
+        provider = get_provider(
+            provider_name,
+            api_key,
+            temperature=0.1,
+            max_tokens=min(settings.LLM_MAX_TOKENS, 8192),
+        )
+        return await asyncio.wait_for(provider.generate(prompt, BUILD_REPAIR_SYSTEM_PROMPT), timeout)
+
+    return _parse_repair_plan(asyncio.run(generate()))
 
 
 def _api_key_for_provider(provider_name: str) -> str | None:

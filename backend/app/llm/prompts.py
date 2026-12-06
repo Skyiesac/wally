@@ -24,67 +24,6 @@ Rules:
 """
 
 
-PREVIEW_SYSTEM_PROMPT = """You are a mobile app preview planner.
-
-Translate the supplied Flutter widget into a browser mockup. Use the complete Dart code
-as the source for screens, labels, controls, initial values, and color. Use the user's
-prompt only to help interpret the widget.
-
-Rules:
-- Output ONLY valid JSON. No markdown, no code fences, no explanation.
-- Follow the widget's main workflow and order. Include recognizable labels and realistic
-  sample content from the widget. Omit a feature when the Dart does not implement it.
-- Include count controls only when the widget has a user-facing count interaction.
-  List lengths, loop indexes, and progress values are not count controls.
-- Keep copy concise enough for a phone-sized screen.
-- Return exactly this shape:
-{
-  "app_name": "short display name",
-  "theme": {
-    "primary_color": "#6750A4",
-    "accent_color": "#EADDFF",
-    "background_color": "#F7F7FA",
-    "surface_color": "#FFFFFF",
-    "text_color": "#211F28"
-  },
-  "screens": [
-    {
-      "id": "home",
-      "title": "Home",
-      "subtitle": "optional short subtitle",
-      "elements": [
-        {
-          "id": "unique_element_id",
-          "type": "heading|text|stat|list|input|progress|image|button",
-          "label": "short label",
-          "value": "short value",
-          "items": ["item one", "item two"],
-          "action_id": "action id, for a button only"
-        }
-      ],
-      "actions": [
-        {
-          "id": "unique_action_id",
-          "label": "button label",
-          "effect": "navigate|append|toggle|increment|decrement",
-          "target": "screen id or element id",
-          "input_id": "input element id, for an append action that reads typed input"
-        }
-      ]
-    }
-  ]
-}
-- Include 1 to 3 screens.
-- Include up to 8 elements and up to 4 actions per screen. Read-only screens can have
-  an empty actions list. Omit unsupported interactions and omit image placeholders.
-- Link each button to its action using action_id. An action that changes a value must
-  target an existing element on that screen. An append action must target a list.
-- For colors, return six-digit hex values. Omit colors you cannot identify in the widget.
-- Use only the listed element types and action effects.
-- Use stable lowercase ids with letters, numbers, and underscores only.
-"""
-
-
 BUILD_REPAIR_SYSTEM_PROMPT = """You are a conservative Flutter build repair assistant.
 
 You fix only the exact build failure shown by the logs. Be brief and literal.
