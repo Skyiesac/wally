@@ -6,6 +6,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field
 
+from app.build.visual_preview import PROBE
 from app.config import settings
 from app.llm.providers import get_provider
 from app.validation.validators import DartCodeValidator, normalize_generated_dart
@@ -53,9 +54,23 @@ class ProjectEditError(ValueError):
     pass
 
 
+class PatchMatchError(ProjectEditError):
+    def __init__(self, change: ProjectChange, number: int, reason: str):
+        self.path = change.path
+        self.feedback = {
+            "path": change.path,
+            "change_number": number,
+            "reason": reason,
+            "rejected_before": change.before[:500],
+        }
+        super().__init__(
+            f"Wally couldn’t find one exact location for the change in {self.path}."
+        )
+
+
 def editable_path(path: str) -> bool:
     return path == "pubspec.yaml" or (
-        bool(DART_PATH.fullmatch(path)) and path != "lib/wally_preview_text.dart"
+        bool(DART_PATH.fullmatch(path)) and path not in {"lib/wally_preview_text.dart", PROBE}
     )
 
 
@@ -64,17 +79,27 @@ def project_inputs(project: Path) -> dict[str, str]:
     return {path.relative_to(project).as_posix(): path.read_bytes().decode("utf-8") for path in paths if path.is_file()}
 
 
-def apply_changes(files: dict[str, str], changes: list[ProjectChange]) -> dict[str, str]:
+def apply_changes(
+    files: dict[str, str], changes: list[ProjectChange], *, normalize: bool = True, allow_empty: bool = False,
+) -> dict[str, str]:
     updated = dict(files)
-    for change in changes:
+    for number, change in enumerate(changes, start=1):
         path = change.path
         if not editable_path(path):
             raise ProjectEditError(f"Wally cannot edit {path}.")
         if change.action == "replace":
             original = updated.get(path)
-            if original is None or not change.before or original.count(change.before) != 1:
-                raise ProjectEditError(f"The proposed change did not match a unique location in {path}.")
-            updated[path] = original.replace(change.before, change.after, 1)
+            if allow_empty and original == change.before:
+                updated[path] = change.after
+                continue
+            if original is None:
+                raise PatchMatchError(change, number, "The file does not exist at this step.")
+            start = original.find(change.before) if change.before else -1
+            if start < 0:
+                raise PatchMatchError(change, number, "The before text has no exact match at this step.")
+            if original.find(change.before, start + 1) >= 0:
+                raise PatchMatchError(change, number, "The before text matches more than one location at this step.")
+            updated[path] = original[:start] + change.after + original[start + len(change.before):]
         elif change.action == "create":
             if path in updated or not change.after:
                 raise ProjectEditError(f"Wally could not create {path}.")
@@ -92,7 +117,8 @@ def apply_changes(files: dict[str, str], changes: list[ProjectChange]) -> dict[s
             errors = validator.check_project_source(text)
             if errors:
                 raise ProjectEditError(f"{path}: {errors[0]}")
-            updated[path] = normalize_generated_dart(text)
+            if normalize:
+                updated[path] = normalize_generated_dart(text)
     return updated
 
 
@@ -121,7 +147,7 @@ def validate_dependencies(before: str, after: str) -> None:
 async def propose_edit(
     files: dict[str, str], history: list[dict], request: str, provider_name: str, key: str,
     diagnostics: str = "",
-) -> EditPlan:
+) -> tuple[EditPlan, dict[str, str]]:
     provider = get_provider(provider_name, key, temperature=0.1, max_tokens=settings.LLM_MAX_TOKENS)
     terms = {word for word in re.findall(r"[a-z0-9]+", request.lower()) if len(word) >= 4}
     scores = {
@@ -130,21 +156,37 @@ async def propose_edit(
     }
     ranked = sorted((path for path in files if scores[path]), key=lambda path: -scores[path])
     failing_files = re.findall(r"lib/[a-zA-Z0-9_/-]+\.dart", diagnostics)
-    preferred = dict.fromkeys(["lib/main.dart", "pubspec.yaml", *failing_files, *ranked[:3], "lib/generated_app.dart"])
-    context = {}
-    remaining = 60_000
-    for path in preferred:
-        if path in files and len(files[path]) <= remaining:
-            context[path] = files[path]
-            remaining -= len(files[path])
-    extra_files: dict[str, str] = {}
-    for _ in range(3):
+    entry_points = ["lib/main.dart", "pubspec.yaml"]
+
+    def select_context(paths: list[str]) -> dict[str, str]:
+        context = {}
+        remaining = 60_000
+        for path in dict.fromkeys(paths):
+            if path in files and len(files[path]) <= remaining:
+                context[path] = files[path]
+                remaining -= len(files[path])
+        return context
+
+    context = select_context([*entry_points, *failing_files, *ranked[:3], "lib/generated_app.dart"])
+    seen_files = set(context)
+    reads_remaining = 2
+    rejected: PatchMatchError | None = None
+    for _ in range(4):
+        patch_feedback = None if rejected is None else {
+            **rejected.feedback,
+            "instruction": (
+                "The previous plan was rejected in full. Generate a complete new plan against the "
+                "supplied original files. Copy before text verbatim, including whitespace, and add "
+                "surrounding source until it matches exactly once. Each step sees prior steps in the new plan."
+            ),
+        }
         prompt = json.dumps({
             "request": request,
             "recent_conversation": history,
             "project_paths": sorted(files),
             "selected_files": context,
             "validation_feedback": diagnostics,
+            "patch_feedback": patch_feedback,
         }, ensure_ascii=False)
         raw = (await provider.generate(prompt, SYSTEM_PROMPT)).strip()
         if raw.startswith("```"):
@@ -156,14 +198,28 @@ async def propose_edit(
             plan = EditPlan.model_validate_json(raw)
         except ValueError as error:
             raise ProjectEditError("Wally received an incomplete code change. Try a more focused request.") from error
-        if not plan.read:
-            return plan
-        requested = {path: files[path] for path in plan.read if path in files and path not in context}
-        if not requested:
-            break
-        # Supply the requested files and the entry point, keeping unrelated source out.
-        extra_files.update(requested)
-        context = {**{path: files[path] for path in ("lib/main.dart", "pubspec.yaml") if path in files}, **extra_files}
-        if sum(map(len, context.values())) > 60_000:
-            break
+        if plan.read:
+            if not reads_remaining:
+                break
+            requested = [path for path in plan.read if path in files and path not in seen_files]
+            focused = [rejected.path] if rejected else []
+            next_context = select_context([*focused, *requested, *entry_points, *context])
+            if not any(path in next_context for path in requested):
+                break
+            reads_remaining -= 1
+            context = next_context
+            seen_files.update(context)
+            continue
+        if rejected is not None and not plan.changes:
+            raise rejected
+        try:
+            return plan, apply_changes(files, plan.changes) if plan.changes else files
+        except PatchMatchError as error:
+            if rejected is not None:
+                raise
+            rejected = error
+            context = select_context([error.path, *context])
+            seen_files.update(context)
+    if rejected is not None:
+        raise rejected
     raise ProjectEditError("Wally could not identify a focused set of files for this change.")

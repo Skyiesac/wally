@@ -129,7 +129,7 @@ npm run dev
 
 Open Wally and enter your provider API key in the app. [Open Wally](http://localhost:3000)
 
-The API and worker read the same backend source from the checkout. After changing backend code, restart them with `docker compose restart api worker`.
+The API reloads changes to the mounted backend source. After changing worker code, run `docker compose restart worker`.
 
 # Contributing
 

@@ -1,10 +1,17 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { APIError, apiClient } from '@/lib/api/client'
 
 type ProjectScope = 'current' | 'apk'
+
+export type SourceDraft = {
+  path: string
+  text: string
+  original: string
+  revisionId: string
+}
 
 type TreeNode = { name: string; path: string; children?: TreeNode[] }
 
@@ -115,21 +122,26 @@ function ExplorerIcon({ name, className = '' }: {
 }
 
 export function ProjectSourceView({
-  appId, revisionId, previewId, buildId, buildMatchesSource, buildReady, active,
+  appId, revisionId, previewId, buildId, buildReady, active, sourceTarget, draft, onDraft, onSave, busy,
 }: {
   appId: string
   revisionId: string
   previewId: string | null
   buildId?: string
-  buildMatchesSource: boolean
   buildReady: boolean
   active: boolean
+  sourceTarget?: { path: string; line: number }
+  draft?: SourceDraft
+  onDraft: (draft?: SourceDraft) => void
+  onSave: (draft: SourceDraft) => void
+  busy: boolean
 }) {
   const [filePath, setFilePath] = useState('lib/main.dart')
+  const sourceView = useRef<HTMLPreElement>(null)
   const [choice, setChoice] = useState<{ buildId: string; scope: ProjectScope }>()
   const completedBuild = buildReady ? buildId : undefined
   const scope = completedBuild
-    ? (choice?.buildId === completedBuild ? choice.scope : buildMatchesSource ? 'apk' : 'current')
+    ? (choice?.buildId === completedBuild ? choice.scope : 'current')
     : 'current'
 
   const project = useQuery({
@@ -148,6 +160,23 @@ export function ProjectSourceView({
   const file = files?.find((entry) => entry.path === filePath)
     ?? files?.find((entry) => entry.path === 'lib/main.dart')
     ?? files?.[0]
+  useEffect(() => {
+    if (!sourceTarget) return
+    setFilePath(sourceTarget.path)
+    if (completedBuild) setChoice({ buildId: completedBuild, scope: 'current' })
+  }, [sourceTarget, completedBuild])
+
+  useEffect(() => {
+    if (active && sourceTarget?.path === file?.path) {
+      sourceView.current?.querySelector('[data-source-location]')?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [active, file?.path, sourceTarget])
+
+  const canEdit = scope === 'current' && !!file?.path.startsWith('lib/') && file.path.endsWith('.dart')
+  const editing = scope === 'current' && draft?.path === file?.path ? draft : undefined
+  const staleDraft = !!editing && editing.revisionId !== revisionId
+  const focused = file?.path === sourceTarget?.path ? sourceTarget?.line : undefined
+  const lines = focused && file?.text != null ? file.text.split('\n') : undefined
   const filename = file?.path.split('/').at(-1)
   const isPng = filename?.endsWith('.png')
   const binary = file?.base64 && `data:${isPng ? 'image/png' : 'application/octet-stream'};base64,${file.base64}`
@@ -195,11 +224,47 @@ export function ProjectSourceView({
               </div>
             </nav>
             <div className="flex max-h-[62vh] min-w-0 flex-col">
-              <p title={file.path} className="shrink-0 truncate border-b border-[#eedbc8] bg-[#fff7ed] px-4 py-2 font-mono text-xs text-clay-900">
-                {file.path}
-              </p>
-              {file.text != null && (
-                <pre className="overflow-auto px-4 py-3 font-mono text-xs leading-relaxed text-ink-900"><code>{file.text}</code></pre>
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#eedbc8] bg-[#fff7ed] px-4 py-2 text-xs text-clay-900">
+                <p title={file.path} className="truncate font-mono">{file.path}</p>
+                <div className="flex gap-3">
+                  {editing ? (
+                    <>
+                      <button type="button" className="underline disabled:opacity-40"
+                        disabled={busy || staleDraft || editing.text === editing.original}
+                        onClick={() => onSave(editing)}>Save Dart</button>
+                      <button type="button" className="underline disabled:opacity-40"
+                        disabled={busy} onClick={() => onDraft()}>Discard draft</button>
+                    </>
+                  ) : draft ? (
+                    <button type="button" className="underline" onClick={() => {
+                      if (completedBuild) setChoice({ buildId: completedBuild, scope: 'current' })
+                      setFilePath(draft.path)
+                    }}>Open Dart draft</button>
+                  ) : canEdit && file.text != null && (
+                    <button type="button" className="underline disabled:opacity-40" disabled={busy}
+                      onClick={() => onDraft({ path: file.path, text: file.text!, original: file.text!, revisionId })}>Edit Dart</button>
+                  )}
+                </div>
+              </div>
+              {staleDraft && (
+                <p role="status" className="px-4 py-2 text-xs text-clay-800">
+                  This draft is based on an earlier version. Copy your changes before discarding it.
+                </p>
+              )}
+              {editing ? (
+                <textarea aria-label={`Dart source for ${file.path}`} autoFocus spellCheck={false}
+                  className="min-h-[40vh] w-full resize-y bg-[#fffaf4] px-4 py-3 font-mono text-xs leading-relaxed text-ink-900"
+                  value={editing.text} readOnly={busy || staleDraft}
+                  onChange={(event) => onDraft({ ...editing, text: event.target.value })} />
+              ) : file.text != null && (
+                <pre ref={sourceView} className="overflow-auto px-4 py-3 font-mono text-xs leading-relaxed text-ink-900">
+                  <code>{lines && focused ? lines.map((line, index) => (
+                    <span key={index} data-source-location={index + 1 === focused ? true : undefined}
+                      className={index + 1 === focused ? 'bg-[#f0d8c0]' : undefined}>
+                      {line}{index < lines.length - 1 ? '\n' : ''}
+                    </span>
+                  )) : file.text}</code>
+                </pre>
               )}
               {binary && (
                 <div className="space-y-3 overflow-auto p-4 text-sm text-clay-900">

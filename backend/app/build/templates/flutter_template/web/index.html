@@ -13,6 +13,23 @@
         window.wallyPreviewTextCommand?.(event.data.command);
       }
     });
+    window.wallyVisualGeometry = (json) => {
+      window.parent.postMessage({ type: 'wally-visual-geometry', boxes: JSON.parse(json) }, '*');
+    };
+    window.addEventListener('message', (event) => {
+      if (event.source !== window.parent) return;
+      if (event.data?.type === 'wally-visual-mode') {
+        window.wallyVisualMode?.(event.data.enabled === true);
+      } else if (event.data?.type === 'wally-visual-wheel') {
+        const { x, y, dx, dy, mode } = event.data;
+        if (![x, y, dx, dy, mode].every(Number.isFinite)) return;
+        const pane = document.elementFromPoint(x, y);
+        pane?.dispatchEvent(new WheelEvent('wheel', {
+          clientX: x, clientY: y, deltaX: dx, deltaY: dy, deltaMode: mode,
+          bubbles: true, cancelable: true, composed: true,
+        }));
+      }
+    });
     const reportRoute = () => window.parent.postMessage({ type: 'wally-preview-route', hash: window.location.hash }, '*');
     window.addEventListener('hashchange', reportRoute);
     window.addEventListener('popstate', reportRoute);

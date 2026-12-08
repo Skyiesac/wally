@@ -7,10 +7,13 @@ from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.visual_edits import VisualEdit
 from app.build.project_source import latest_app_version
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
+from app.build.visual_preview import MANIFEST
 from app.config import settings
 from app.database import get_db
+from app.generation.project_editor import editable_path
 from app.models.app_models import App, AppEdit, AppVersion
 from app.tasks.build_tasks import PREVIEW_ROOT
 from app.tasks.edit_tasks import WIDGET, edit_app_project, expire_edit, legacy_prompt
@@ -23,10 +26,13 @@ logger = logging.getLogger(__name__)
 class EditRequest(BaseModel):
     id: UUID
     base_version_id: str
-    action: Literal["edit", "preview", "restore", "text"]
+    action: Literal["edit", "preview", "restore", "text", "visual", "code", "undo", "redo", "map"]
     prompt: str = Field(default="", max_length=2000)
     version_id: str | None = None
     source: str | None = Field(default=None, max_length=300_000)
+    path: str | None = Field(default=None, max_length=250)
+    preview_id: UUID | None = None
+    visual: VisualEdit | None = None
     provider: Literal["openai", "anthropic", "gemini"] | None = None
     api_key: SecretStr | None = None
 
@@ -62,7 +68,8 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
         source = (TemplateManager(FLUTTER_TEMPLATE_DIR).generated_widget_source(latest.generated_code, component)
                   if component else None)
     preview_edit = next((edit for edit in reversed(edits) if edit.action == "preview" and edit.base_version_id == latest.id), None)
-    history = [(edit.created_at, _turn(edit)) for edit in edits if edit.action != "preview"]
+    map_edit = next((edit for edit in reversed(edits) if edit.action == "map" and edit.base_version_id == latest.id), None)
+    history = [(edit.created_at, _turn(edit)) for edit in edits if edit.action not in {"preview", "map"}]
     history.extend((version.created_at, {
         "id": version.id, "action": "edit", "prompt": prompt, "status": "success", "reply": "Version saved.",
     }) for version in versions if (prompt := legacy_prompt(version)))
@@ -75,7 +82,10 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
         "preview_id": preview_id,
         "active": next((_turn(edit) for edit in edits if edit.status in {"queued", "working"}), None),
         "preview_failed": preview_edit.message if preview_edit and preview_edit.status == "error" else None,
+        "visual_map_failed": map_edit.message if map_edit and map_edit.status == "error" else None,
         "history": [turn for _, turn in sorted(history, key=lambda item: item[0])],
+        "can_undo": bool(metadata.get("visual_undo")),
+        "can_redo": bool(metadata.get("visual_redo")),
         "versions": [{"id": version.id, "number": version.version_number, "prompt": version.prompt} for version in versions],
     }
     db.commit()
@@ -124,6 +134,38 @@ def submit_edit(
             raise HTTPException(status_code=422, detail="There are no text changes to save.")
         payload = {"source": request.source}
         prompt = "Edit preview text"
+    if request.action == "code":
+        if (
+            not request.path or not request.path.endswith(".dart") or
+            not editable_path(request.path) or request.source is None
+        ):
+            raise HTTPException(status_code=422, detail="Choose an existing Dart file to save.")
+        payload = {"path": request.path, "source": request.source}
+        prompt = f"Edit {request.path}"
+    metadata = latest.generation_metadata or {}
+    if request.action in {"visual", "map"}:
+        preview_id = str(request.preview_id)
+        if (preview_id != metadata.get("preview_id") or
+                not (PREVIEW_ROOT / preview_id / "web" / MANIFEST).is_file()):
+            raise HTTPException(status_code=409, detail="Open the current visual preview and try again.")
+    if request.action == "map":
+        payload = {"preview_id": preview_id}
+        prompt = "Refresh widget editing data"
+    if request.action == "visual":
+        if not request.visual:
+            raise HTTPException(status_code=422, detail="Choose a visual edit to apply.")
+        payload = {"preview_id": preview_id, "operation": request.visual.model_dump()}
+        prompt = {
+            "property": "Edit widget property", "resize": "Resize widget", "insert": "Insert widget",
+            "move": "Move widget", "duplicate": "Duplicate widget", "delete": "Delete widget",
+        }[request.visual.operation]
+    if request.action in {"undo", "redo"}:
+        stack = metadata.get(f"visual_{request.action}", [])
+        target = db.get(AppVersion, stack[-1]) if stack else None
+        if target is None or target.app_id != app_id:
+            raise HTTPException(status_code=409, detail="There is no visual change in that direction.")
+        payload = {"version_id": target.id}
+        prompt = f"{request.action.title()} visual change"
     if request.action == "preview":
         prompt = "Prepare preview"
     edit = AppEdit(id=edit_id, app_id=app_id, base_version_id=latest.id, action=request.action,

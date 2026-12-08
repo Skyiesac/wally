@@ -16,6 +16,7 @@ from celery import Task
 from celery.exceptions import Retry
 
 from app.build.project_source import project_source_key, read_project_source
+from app.build import visual_preview
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, GENERATED_WRAPPER, TemplateManager
 from app.database import SessionLocal
 from app.llm.prompts import BUILD_REPAIR_SYSTEM_PROMPT
@@ -175,6 +176,12 @@ def stage_preview(preview_id: str) -> None:
                 shutil.rmtree(entry, ignore_errors=True)
         except FileNotFoundError:
             pass
+    for entry in (PREVIEW_ROOT.parent / visual_preview.EDITOR_MAP_DIR).glob("*.json"):
+        try:
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
     preview.mkdir(exist_ok=True)
 
 
@@ -267,7 +274,22 @@ def render_preview(
         shutil.rmtree(project, ignore_errors=True)
 
 
-def _compile_preview(cmd: list[str], project: Path, editable: bool, preview_id: str) -> None:
+def _compile_preview(cmd: list[str], project: Path, editable: bool, preview_id: str, *, visual: bool = False) -> None:
+    if visual:
+        originals = visual_preview.instrument(project)
+        try:
+            _run_preview_command(cmd, project)
+        except subprocess.CalledProcessError:
+            if not originals:
+                raise
+            logger.warning("Retrying Flutter preview %s without visual instrumentation", preview_id)
+            visual_preview.restore(project, originals, keep_manifest=False)
+            shutil.rmtree(project / "build" / "web", ignore_errors=True)
+            _run_preview_command(cmd, project)
+        finally:
+            visual_preview.restore(project, originals, keep_manifest=True)
+        return
+
     original = _instrument_preview_text(project) if editable else None
     try:
         _run_preview_command(cmd, project)

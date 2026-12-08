@@ -94,7 +94,7 @@ export interface BuildRequest {
 
 export interface WorkspaceTurn {
   id: string
-  action: 'edit' | 'preview' | 'text' | 'restore'
+  action: 'edit' | 'preview' | 'text' | 'restore' | 'visual' | 'code' | 'undo' | 'redo' | 'map'
   prompt: string
   status: 'queued' | 'working' | 'success' | 'error'
   reply: string
@@ -109,6 +109,9 @@ export interface AppWorkspace {
   preview_id: string | null
   active: WorkspaceTurn | null
   preview_failed: string | null
+  visual_map_failed?: string | null
+  can_undo: boolean
+  can_redo: boolean
   history: WorkspaceTurn[]
   versions: { id: string; number: number; prompt: string }[]
 }
@@ -119,6 +122,9 @@ export interface WorkspaceEditRequest {
   action: WorkspaceTurn['action']
   prompt?: string
   source?: string
+  path?: string
+  preview_id?: string
+  visual?: VisualOperation
   version_id?: string
   provider?: LLMProvider
   api_key?: string
@@ -130,3 +136,40 @@ export interface WSMessage {
   download_url?: string
   error?: string
 }
+
+export interface VisualProperty {
+  id: string
+  label: string
+  value: string
+  options?: string[]
+}
+
+export interface VisualWidget {
+  type: string
+  path: string
+  line: number
+  column: number
+  start: number
+  end: number
+  editable: boolean
+  properties: VisualProperty[]
+  layout: 'horizontal' | 'vertical' | 'stack' | null
+  emptySlot: boolean
+  insert: boolean
+  constant: boolean
+  canBeConst: boolean
+  scope: string
+  parent: string | null
+  position: number
+  count: number | null
+  move: boolean
+  delete: boolean
+  duplicate: boolean
+}
+
+export type VisualOperation =
+  | { operation: 'property'; widget: string; property: string; value: string }
+  | { operation: 'resize'; widget: string; width: string; height: string }
+  | { operation: 'move'; widget: string; target: string; index: number }
+  | { operation: 'insert'; component: string; target: string; index: number }
+  | { operation: 'delete' | 'duplicate'; widget: string }

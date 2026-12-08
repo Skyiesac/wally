@@ -3,21 +3,26 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { apiClient } from '@/lib/api/client'
+import { VisualPreviewEditor, type VisualControls } from './VisualPreviewEditor'
+import type { ReactNode } from 'react'
 import type { PreviewTextRange } from '@/lib/api/types'
 
 const unavailable = 'Flutter preview is unavailable.'
 
-export function useFlutterPreview(id?: string) {
-  const { data, isPending, error } = useQuery({
+export function useFlutterPreview(id?: string, refreshingMap = false) {
+  const { data, isPending, isFetching, error, refetch } = useQuery({
     queryKey: ['flutter-preview', id],
     enabled: !!id,
     queryFn: () => apiClient.getPreview(id!),
-    refetchInterval: (query) => query.state.data?.status === 'pending' ? 2000 : false,
+    refetchInterval: (query) => {
+      const data = query.state.data
+      return data?.status === 'pending' || (refreshingMap && data?.visual_map_needs_refresh) ? 2000 : false
+    },
     // Keep the exact source used by the editor even if the server later expires the preview.
     staleTime: (query) => query.state.data?.generated_code ? Infinity : 0,
     retry: 1,
   })
-  return { id, data, error, waiting: !!id && !error && (isPending || data?.status === 'pending') }
+  return { id, data, error, isFetching, refetch, waiting: !!id && !error && (isPending || data?.status === 'pending') }
 }
 
 function PreviewFrame({
@@ -31,6 +36,7 @@ function PreviewFrame({
   onFrameReady,
   onFrameError,
   interactive,
+  visual,
 }: {
   id: string
   ranges?: PreviewTextRange[] | null
@@ -42,6 +48,7 @@ function PreviewFrame({
   onFrameReady?: () => void
   onFrameError?: () => void
   interactive: boolean
+  visual?: VisualControls
 }) {
   const iframe = useRef<HTMLIFrameElement>(null)
   const initialRoute = useRef(route)
@@ -99,6 +106,26 @@ function PreviewFrame({
     onEditingChange?.(!editing)
   }
 
+  const renderFrame = (overlay?: ReactNode) => (
+      <div className={status === 'loading' ? 'invisible absolute pointer-events-none' :
+        deviceFrame ? 'mx-auto max-w-[min(365px,max(240px,calc((100dvh-170px)/2)))] overflow-hidden rounded-[2.2rem] border-[7px] border-[#241a15] bg-white ring-2 ring-[#a97854] shadow-[0_20px_44px_rgba(91,53,31,0.25)]' : undefined}>
+        {deviceFrame && <div aria-hidden="true" className="relative h-3 bg-[#241a15] after:absolute after:left-1/2 after:top-0 after:h-1.5 after:w-9 after:-translate-x-1/2 after:rounded-full after:bg-[#554032]" />}
+        <div className="relative">
+          <iframe
+            key={loadAttempt}
+            ref={iframe}
+            title="Flutter app preview"
+            tabIndex={interactive && !visual?.enabled ? undefined : -1}
+            sandbox="allow-scripts"
+            src={apiClient.getPreviewURL(id) + (initialRoute.current ?? '')}
+            className={deviceFrame ? 'block aspect-[9/18] w-full bg-white' :
+              'mx-auto block h-[680px] w-full max-w-[390px] rounded-xl border border-earth-200 bg-white'}
+          />
+          {overlay}
+        </div>
+      </div>
+  )
+
   if (status === 'unavailable') return (
     <>
       <p role="status">The preview built successfully, but it couldn’t load in your browser.</p>
@@ -128,20 +155,9 @@ function PreviewFrame({
           )}
         </div>
       )}
-      <div className={status === 'loading' ? 'invisible absolute pointer-events-none' :
-        deviceFrame ? 'mx-auto max-w-[min(365px,max(240px,calc((100dvh-170px)/2)))] overflow-hidden rounded-[2.2rem] border-[7px] border-[#241a15] bg-white ring-2 ring-[#a97854] shadow-[0_20px_44px_rgba(91,53,31,0.25)]' : undefined}>
-        {deviceFrame && <div aria-hidden="true" className="relative h-3 bg-[#241a15] after:absolute after:left-1/2 after:top-0 after:h-1.5 after:w-9 after:-translate-x-1/2 after:rounded-full after:bg-[#554032]" />}
-        <iframe
-          key={loadAttempt}
-          ref={iframe}
-          title="Flutter app preview"
-          tabIndex={interactive ? undefined : -1}
-          sandbox="allow-scripts"
-          src={apiClient.getPreviewURL(id) + (initialRoute.current ?? '')}
-          className={deviceFrame ? 'block aspect-[9/18] w-full bg-white' :
-            'mx-auto block h-[680px] w-full max-w-[390px] rounded-xl border border-earth-200 bg-white'}
-        />
-      </div>
+      {visual ? (
+        <VisualPreviewEditor iframe={iframe} controls={visual} frame={renderFrame} interactive={interactive && status === 'ready'} />
+      ) : renderFrame()}
     </>
   )
 }
@@ -160,6 +176,7 @@ export function FlutterPreview({
   onFrameReady,
   onFrameError,
   interactive = true,
+  visual,
 }: {
   preview: ReturnType<typeof useFlutterPreview>
   submitting?: boolean
@@ -174,6 +191,7 @@ export function FlutterPreview({
   onFrameReady?: () => void
   onFrameError?: () => void
   interactive?: boolean
+  visual?: VisualControls
 }) {
   const { id, data, error } = preview
   const waiting = submitting || preview.waiting
@@ -202,6 +220,7 @@ export function FlutterPreview({
             onFrameReady={onFrameReady}
             onFrameError={onFrameError}
             interactive={interactive}
+            visual={visual}
           />
         </>
       ) : (

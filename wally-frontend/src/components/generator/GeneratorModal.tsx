@@ -7,11 +7,10 @@ import { Select } from '@/components/ui/Select'
 import { Textarea } from '@/components/ui/Textarea'
 import { apiClient } from '@/lib/api/client'
 import { useBuild, useBuildLogs, useCreateApp, useCreateBuild, useGenerateCode } from '@/lib/api/hooks'
-import type { LLMProvider, PreviewTextRange, WorkspaceEditRequest } from '@/lib/api/types'
+import type { LLMProvider, VisualOperation, VisualWidget, WorkspaceEditRequest } from '@/lib/api/types'
 import { BUILD_STATUS_COLORS, BUILD_STATUS_LABELS, LLM_PROVIDERS } from '@/lib/constants'
 import { FlutterPreview, useFlutterPreview } from './FlutterPreview'
-import { ProjectSourceView } from './ProjectSourceView'
-import { applyPreviewTextEdits, type PreviewTextEdit } from './previewText'
+import { ProjectSourceView, type SourceDraft } from './ProjectSourceView'
 
 const USER_ID = process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001'
 const PROMPT_MAX_LENGTH = 2000
@@ -20,6 +19,7 @@ const PROMPT_MIN_HEIGHT = 88
 const DEFAULT_CHAT_WIDTH = 35
 const MIN_CHAT_WIDTH = 30
 const MAX_CHAT_WIDTH = 60
+const NO_WIDGETS: Record<string, VisualWidget> = {}
 
 type ChatMessage = { prompt: string; status: 'pending' | 'success' | 'error'; reply: string }
 
@@ -74,12 +74,16 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   const [chatWidth, setChatWidth] = useState(DEFAULT_CHAT_WIDTH)
   const [resizing, setResizing] = useState(false)
   const [actionError, setActionError] = useState<string>()
-  const [editingText, setEditingText] = useState(false)
-  const [textEdits, setTextEdits] = useState<Record<number, PreviewTextEdit>>({})
+  const [editMode, setEditMode] = useState(false)
+  const [selectedWidget, setSelectedWidget] = useState<string>()
+  const [sourceTarget, setSourceTarget] = useState<{ path: string; line: number }>()
+  const [sourceDraft, setSourceDraft] = useState<SourceDraft>()
+  const [lastAction, setLastAction] = useState<{ id: string; base: string; action: WorkspaceEditRequest['action'] }>()
   const [apk, setApk] = useState<{ id: string; revisionId: string }>()
   const mounted = useRef(false)
   const submitting = useRef(false)
   const requestedPreview = useRef<string>()
+  const requestedMap = useRef<string>()
   const currentRoute = useRef('')
   const initialCredentials = useRef<{provider: LLMProvider; api_key: string}>()
   const conversation = useRef<HTMLDivElement>(null)
@@ -101,9 +105,9 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   })
   const info = workspace.data
   const active = info?.active
-  const version = info && { appId: info.id, id: info.version_id, source: info.source, previewId: info.preview_id }
+  const version = info && { appId: info.id, id: info.version_id, previewId: info.preview_id }
   const preview = useFlutterPreview(version?.previewId ?? undefined)
-  const currentPreview = useFlutterPreview(displayedId)
+  const currentPreview = useFlutterPreview(displayedId, editMode && !info?.visual_map_failed)
   const updatingFrame = !!displayedId && !!version?.previewId && displayedId !== version.previewId
   const messages = useMemo<ChatMessage[]>(() => info ? [
     { prompt: info.original_prompt, status: 'success', reply: 'Your app was created.' },
@@ -118,13 +122,14 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   const logs = useBuildLogs(buildStatus === 'FAILED' ? apk?.id ?? null : null)
 
   const busy = submittingAction || !!active || createBuild.isPending
-  const savingText = active?.action === 'text'
   const building = !!apk && (!buildStatus ? !build.error : ['PENDING', 'QUEUED', 'BUILDING'].includes(buildStatus))
-  const editedSource = version?.source
-    ? applyPreviewTextEdits(version.source, Object.values(textEdits))
-    : version?.source
-  const unsavedText = editedSource !== version?.source
-  const canSend = !busy && !editingText && !unsavedText && (!appId || !!version)
+  const dirtyCode = !!sourceDraft && sourceDraft.text !== sourceDraft.original
+  const canSend = !busy && !dirtyCode && (!appId || !!version)
+  const lastTurn = info?.history.find((entry) => entry.id === lastAction?.id)
+  const visualWidgets = currentPreview.data?.visual_widgets
+  const mapNeedsRefresh = currentPreview.data?.visual_map_needs_refresh
+  const mapError = mapNeedsRefresh ? info?.visual_map_failed : undefined
+  const canEditFrame = !!version?.previewId && !!displayedId && !updatingFrame
   const name = info?.name || appName.trim() || 'My Wally App'
   const credentials = { provider, api_key: apiKey.trim() }
 
@@ -182,7 +187,9 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
       byte.toString(16).padStart(2, '0'),
     ).join('')
     try {
-      await apiClient.submitWorkspaceEdit(targetAppId, { ...request, id, base_version_id: baseVersionId })
+      const turn = await apiClient.submitWorkspaceEdit(targetAppId, { ...request, id, base_version_id: baseVersionId })
+      setLastAction({ id: turn.id, base: baseVersionId, action: request.action })
+      if (request.action !== 'visual') setSelectedWidget(undefined)
       return true
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Wally couldn’t start this request.')
@@ -206,9 +213,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   }, [version?.id, version?.previewId, active, info?.preview_failed])
 
   useEffect(() => {
-    setTextEdits({})
-    setEditingText(false)
-  }, [version?.id])
+    if (lastTurn?.status === 'success' && lastAction?.action === 'code') {
+      setSourceDraft((draft) => draft?.revisionId === lastAction.base ? undefined : draft)
+    }
+  }, [lastTurn?.status, lastAction])
 
   async function sendPrompt() {
     const request = prompt.trim()
@@ -265,13 +273,37 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
     }
   }
 
-  function changePreviewText(range: PreviewTextRange, replacement: string) {
-    setTextEdits((edits) => ({ ...edits, [range.start]: { ...range, replacement } }))
+  function prepareEditorMap() {
+    if (!displayedId || !canEditFrame || !canSend) return
+    requestedMap.current = displayedId
+    void queueProjectAction({ action: 'map', preview_id: displayedId })
   }
 
-  async function saveText() {
-    if (!version || !editedSource || !unsavedText || busy || editingText) return
-    await queueProjectAction({ action: 'text', source: editedSource })
+  useEffect(() => {
+    if (editMode && mapNeedsRefresh && !mapError && requestedMap.current !== displayedId) {
+      prepareEditorMap()
+    }
+  }, [editMode, mapNeedsRefresh, mapError, displayedId, canEditFrame, canSend])
+
+  function toggleVisualMode() {
+    if (editMode) {
+      setEditMode(false)
+      setSelectedWidget(undefined)
+    } else if (canEditFrame && !busy && !dirtyCode) {
+      setEditMode(true)
+      if (visualWidgets == null) void currentPreview.refetch()
+    }
+  }
+
+  function applyVisual(operation: VisualOperation) {
+    if (!version?.previewId || !canEditFrame || !canSend) return
+    if (operation.operation !== 'property' && operation.operation !== 'resize') setSelectedWidget(undefined)
+    void queueProjectAction({ action: 'visual', preview_id: version.previewId, visual: operation })
+  }
+
+  function saveCode(draft: SourceDraft) {
+    if (busy || draft.revisionId !== version?.id) return
+    void queueProjectAction({ action: 'code', path: draft.path, source: draft.text })
   }
 
   async function startBuild() {
@@ -577,8 +609,8 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
 
             <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }}
               className="shrink-0 border-t border-[#edd9c7] bg-[#fff7ee] p-3 sm:px-4">
-              {(editingText || unsavedText) && (
-                <p className="mb-2 text-xs text-clay-800">Finish and save your preview text edits to continue.</p>
+              {dirtyCode && (
+                <p className="mb-2 text-xs text-clay-800">Save or discard your Dart draft to continue.</p>
               )}
               <div className="flex items-end gap-2 rounded-2xl border border-[#dcbfa4] bg-[#fffaf4] p-1.5 focus-within:ring-2 focus-within:ring-clay-200 [&>div]:min-w-0 [&>div]:flex-1">
                 <Textarea ref={composerRef} aria-label={version ? 'Request a change' : 'Describe your app'} value={prompt}
@@ -659,11 +691,26 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                 ))}
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {unsavedText && (
-                  <button type="button" onClick={saveText} disabled={busy || editingText || updatingFrame}
-                    className="rounded-xl border border-[#dec2a9] bg-[#fffaf4] px-3 py-2 text-sm font-medium text-clay-900 hover:bg-white disabled:opacity-50">
-                    {savingText ? 'Saving…' : 'Save text edits'}
-                  </button>
+                {tab === 'Preview' && version && (
+                  <>
+                    <button type="button" aria-pressed={editMode} onClick={toggleVisualMode}
+                      disabled={!editMode && (!canEditFrame || busy || dirtyCode)}
+                      className={`${tabClass(editMode)} disabled:opacity-45`}>
+                      <BuilderIcon name="edit" />
+                      Edit Mode
+                    </button>
+                    {editMode && (
+                      <div role="group" aria-label="Visual edit history" className="flex gap-2 text-xs">
+                        {(['undo', 'redo'] as const).map((action) => (
+                          <button key={action} type="button" disabled={!canSend || !info?.[`can_${action}`]}
+                            onClick={() => { setSelectedWidget(undefined); void queueProjectAction({ action }) }}
+                            className="rounded-md px-1.5 py-1 font-medium capitalize text-clay-800 hover:bg-[#f3e1cf] disabled:opacity-40">
+                            {action}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
                 {buildStatus === 'SUCCESS' && apk && (
                   <a href={apiClient.getDownloadURL(apk.id)} download aria-label="Download APK" title="Download APK"
@@ -683,6 +730,12 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
               </div>
             </header>
 
+            {((lastAction && ['visual', 'code', 'undo', 'redo'].includes(lastAction.action) && lastTurn?.status === 'error') ||
+                (actionError && (editMode || tab === 'Code'))) && (
+              <p role="alert" className="shrink-0 border-b border-[#edd9c7] bg-[#fff7ee] px-4 py-2 text-sm text-red-800">
+                {actionError || lastTurn?.reply}
+              </p>
+            )}
             {apk && (
               <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[#edd9c7] bg-[#fffaf4] px-4 py-2 text-sm">
                 <span className="font-medium text-clay-900">
@@ -709,25 +762,71 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                     ? 'Reconnecting to check this request…' : active?.reply || 'Preparing your app…'}
                 </p>
               )}
-              <div hidden={tab !== 'Preview'} className={`relative min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
+              <div hidden={tab !== 'Preview'}
+                onClick={(event) => { if (event.target === event.currentTarget) setSelectedWidget(undefined) }}
+                className={`relative min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
                 {Array.from(new Set([displayedId, version?.previewId].filter((id): id is string => !!id))).map((id) => {
                   const candidate = id === version?.previewId
                   const staging = candidate && updatingFrame
+                  const framePreview = candidate ? preview : currentPreview
+                  const widgets = framePreview.data?.visual_widgets ?? NO_WIDGETS
                   return (
                     <div key={id} aria-hidden={staging || undefined}
                       className={staging ? 'pointer-events-none absolute inset-0 overflow-hidden px-4 py-8 opacity-0 sm:px-6' : undefined}>
                       <FlutterPreview key={previewAttempts[id] ?? 0}
-                        preview={candidate ? preview : currentPreview} deviceFrame
+                        preview={framePreview} deviceFrame
                         interactive={!staging}
                         route={currentRoute.current}
                         onRouteChange={staging ? undefined : (route) => { currentRoute.current = route }}
                         onFrameReady={candidate ? () => { setDisplayedId(id); setFailedPreview(undefined) } : undefined}
                         onFrameError={staging ? () => setFailedPreview(id) : undefined}
-                        onTextChange={candidate && !staging && (!busy || editingText) ? changePreviewText : undefined}
-                        onEditingChange={setEditingText} />
+                        visual={{
+                          enabled: editMode && tab === 'Preview' && Object.keys(widgets).length > 0,
+                          disabled: !canSend || !candidate || staging,
+                          widgets,
+                          selectedId: selectedWidget,
+                          onSelect: setSelectedWidget,
+                          onChange: applyVisual,
+                          onSource: (path) => {
+                            setSourceTarget({ path, line: selectedWidget ? widgets[selectedWidget]?.line ?? 1 : 1 })
+                            setTab('Code')
+                          },
+                        }} />
                     </div>
                   )
                 })}
+                {editMode && !busy && !updatingFrame && currentPreview.data?.status === 'ready' &&
+                    !Object.keys(visualWidgets ?? NO_WIDGETS).length && (
+                  <div className="mx-auto mt-3 w-fit rounded-md bg-[#fff7ee] px-3 py-2 text-sm text-clay-900">
+                    {currentPreview.isFetching ? (
+                      <p role="status">Checking for editable widgets…</p>
+                    ) : currentPreview.error || visualWidgets === undefined ? (
+                      <>
+                        <p role="status">Wally couldn’t load editing data for this preview.</p>
+                        <button type="button" className="underline" onClick={() => void currentPreview.refetch()}>
+                          Check again
+                        </button>
+                      </>
+                    ) : visualWidgets === null ? (
+                      <>
+                        <p role="status">This preview was built without editing data.</p>
+                        <button type="button" disabled={!canSend} className="underline disabled:opacity-45"
+                          onClick={() => void queueProjectAction({ action: 'preview' })}>
+                          Prepare editable preview
+                        </button>
+                      </>
+                    ) : (
+                      <p role="status">This preview has no supported widgets. You can edit its Dart files in Code.</p>
+                    )}
+                  </div>
+                )}
+                {editMode && !busy && mapNeedsRefresh && (mapError || actionError) && (
+                  <div className="mx-auto mt-3 w-fit rounded-md bg-[#fff7ee] px-3 py-2 text-sm text-clay-900">
+                    {mapError && <p role="alert">{mapError}</p>}
+                    <button type="button" className="underline" disabled={!canSend}
+                      onClick={prepareEditorMap}>Retry editing data</button>
+                  </div>
+                )}
                 {failedPreview && updatingFrame && (
                   <div className="relative z-10 mx-auto mb-3 w-fit rounded-lg bg-[#fff8ef] px-3 py-2 text-sm text-clay-900">
                     <p role="alert">The updated preview couldn’t load.</p>
@@ -752,8 +851,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
               <div hidden={tab !== 'Code'} className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
                 {version ? (
                   <ProjectSourceView appId={version.appId} revisionId={version.id} previewId={version.previewId}
-                    buildId={apk?.id} buildMatchesSource={apk?.revisionId === version.id}
-                    buildReady={buildStatus === 'SUCCESS'} active={tab === 'Code'} />
+                    buildId={apk?.id}
+                    buildReady={buildStatus === 'SUCCESS'} active={tab === 'Code'}
+                    sourceTarget={sourceTarget} draft={sourceDraft} onDraft={setSourceDraft}
+                    onSave={saveCode} busy={busy} />
                 ) : (
                   <p className="py-12 text-center text-sm text-clay-800">Your generated Dart code will appear here.</p>
                 )}

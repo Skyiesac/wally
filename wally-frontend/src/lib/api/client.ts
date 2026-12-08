@@ -10,6 +10,7 @@ import type {
   BuildRequest,
   App,
   AppWorkspace,
+  VisualWidget,
   WorkspaceEditRequest,
   WorkspaceTurn,
   Build,
@@ -139,6 +140,8 @@ class APIClient {
     status: 'pending' | 'ready' | 'unavailable'
     message?: string | null
     text_ranges?: PreviewTextRange[] | null
+    visual_widgets?: Record<string, VisualWidget> | null
+    visual_map_needs_refresh?: boolean
     generated_code?: string | null
     can_retry?: boolean
   }> {

@@ -6,7 +6,7 @@ from anthropic import AsyncAnthropic
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
-from httpx import RequestError
+from httpx import RequestError, TimeoutException
 from openai import AsyncOpenAI
 
 from app.config import settings
@@ -15,6 +15,8 @@ from .base import LLMProvider
 logger = logging.getLogger("uvicorn.error")
 GEMINI_DEFAULT_MODELS = {"gemini-3.8-flash", "gemini-flash-latest"}
 GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.6-flash")
+GEMINI_EDIT_ATTEMPT_TIMEOUT = 50
+GEMINI_FALLBACK_STATUSES = {403, 404, 408, 503, 504}
 
 
 class GeminiModelUnavailableError(ValueError):
@@ -137,6 +139,7 @@ class GeminiProvider(LLMProvider):
             ),
         )
         self.model = model or settings.GEMINI_MODEL
+        self.use_listed_fallbacks = self.model in GEMINI_DEFAULT_MODELS
         self.temperature = temperature
         self.max_tokens = max_tokens
 
@@ -168,6 +171,14 @@ class GeminiProvider(LLMProvider):
         prompt: str,
         system_prompt: str,
     ) -> genai_types.GenerateContentResponse:
+        # Leave time for model discovery and another attempt within the edit job.
+        timeout = GEMINI_EDIT_ATTEMPT_TIMEOUT if self.temperature <= 0.2 else None
+        async with asyncio.timeout(timeout):
+            return await self._request_content(model, prompt, system_prompt)
+
+    async def _request_content(
+        self, model: str, prompt: str, system_prompt: str,
+    ) -> genai_types.GenerateContentResponse:
         thinking_level = self._thinking_level(model)
         config = self._config(system_prompt, thinking_level=thinking_level)
         try:
@@ -185,20 +196,24 @@ class GeminiProvider(LLMProvider):
         model = self.model
         try:
             response = await self._generate_content(model, prompt, system_prompt)
-        except genai_errors.APIError as error:
-            if error.code not in (403, 404, 503) or model not in GEMINI_DEFAULT_MODELS:
+        except (TimeoutError, TimeoutException):
+            if not self.use_listed_fallbacks:
                 raise
-            response = await self._generate_with_listed_model(model, error.code, prompt, system_prompt)
+            response = await self._generate_with_listed_model(model, "timed out", prompt, system_prompt)
+        except genai_errors.APIError as error:
+            if error.code not in GEMINI_FALLBACK_STATUSES or not self.use_listed_fallbacks:
+                raise
+            response = await self._generate_with_listed_model(model, f"returned HTTP {error.code}", prompt, system_prompt)
         return response.text or ""
 
     async def _generate_with_listed_model(
         self,
         model: str,
-        status: int,
+        failure: str,
         prompt: str,
         system_prompt: str,
     ) -> genai_types.GenerateContentResponse:
-        primary_failure = f"{model} returned HTTP {status}."
+        primary_failure = f"{model} {failure}."
         try:
             async with asyncio.timeout(8):
                 catalog = await self.client.aio.models.list()
@@ -217,14 +232,17 @@ class GeminiProvider(LLMProvider):
             ) from None
 
         primary_listing = "listed by Google" if model in available else "absent from Google’s model list"
-        failures = [f"{model} (HTTP {status}, {primary_listing})"]
-        fallbacks = [candidate for candidate in GEMINI_FALLBACK_MODELS if candidate in available]
+        failures = [f"{model} ({failure}, {primary_listing})"]
+        fallbacks = [candidate for candidate in GEMINI_FALLBACK_MODELS if candidate != model and candidate in available]
         for candidate in fallbacks:
-            logger.warning("Gemini %s returned HTTP %s. Trying listed model %s.", model, status, candidate)
+            logger.warning("Gemini %s %s. Trying listed model %s.", model, failure, candidate)
             try:
                 response = await self._generate_content(candidate, prompt, system_prompt)
+            except (TimeoutError, TimeoutException):
+                failures.append(f"{candidate} (timed out)")
+                continue
             except genai_errors.APIError as error:
-                if error.code not in (403, 404, 503):
+                if error.code not in GEMINI_FALLBACK_STATUSES:
                     raise
                 failures.append(f"{candidate} (HTTP {error.code})")
                 continue

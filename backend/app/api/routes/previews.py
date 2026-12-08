@@ -10,6 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, SecretStr
 
+from app.build.visual_preview import MANIFEST, MAPPING_VERSION, editor_manifest
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, ProjectConfig, TemplateManager
 from app.config import settings
 from app.tasks.build_tasks import PREVIEW_ROOT, render_preview, stage_preview
@@ -33,6 +34,8 @@ class PreviewStatus(BaseModel):
     text_ranges: list["TextRange"] | None = None
     generated_code: str | None = None
     can_retry: bool = True
+    visual_widgets: dict | None = None
+    visual_map_needs_refresh: bool = False
 
 
 class TextRange(BaseModel):
@@ -94,7 +97,12 @@ def get_preview(preview_id: UUID) -> PreviewStatus:
             text_ranges = json.loads((web / "wally-text-ranges.json").read_text())
         except (OSError, ValueError):
             text_ranges = None
-        return PreviewStatus(status="ready", text_ranges=text_ranges, generated_code=generated_code)
+        widgets = editor_manifest(web / MANIFEST)
+        needs_refresh = bool(widgets) and next(iter(widgets.values())).get("mappingVersion") != MAPPING_VERSION
+        return PreviewStatus(
+            status="ready", text_ranges=text_ranges, generated_code=generated_code, visual_widgets=widgets,
+            visual_map_needs_refresh=needs_refresh,
+        )
     failure = preview / "failure"
     if failure.is_file():
         reason = failure.read_text()
