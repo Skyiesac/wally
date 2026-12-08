@@ -9,15 +9,11 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
 
 from app.api.schemas import GenerateRequest, GenerationResponse, ValidationResponse
-from app.build.project_source import latest_app_version
-from app.database import SessionLocal
 from app.generation.orchestrator import GenerationOrchestrator, GenerationRequest as GenRequest
-from app.generation.requirements import ClarificationRequest, ClarificationResponse, ProjectRequirements, clarify_requirements
+from app.generation.requirements import ClarificationRequest, ClarificationResponse, clarify_requirements
 from app.generation.styles import STYLES
-from app.models.app_models import App, AppVersion
 
 router = APIRouter(prefix="/api/generation", tags=["generation"])
 logger = logging.getLogger("uvicorn.error")
@@ -54,26 +50,7 @@ def list_styles() -> list[dict]:
 
 @router.post("/clarify", response_model=ClarificationResponse)
 async def clarify(request: ClarificationRequest) -> ClarificationResponse:
-    project = None
-    if request.app_id:
-        with SessionLocal() as db:
-            app = db.get(App, request.app_id)
-            base = latest_app_version(db, request.app_id)
-            if app is None or base is None:
-                raise HTTPException(status_code=404, detail="App workspace not found.")
-            if base.id != request.base_version_id:
-                raise HTTPException(status_code=409, detail="This app has a newer version. Review it and try again.")
-            requirements = ProjectRequirements.model_validate((base.generation_metadata or {}).get("requirements", {}))
-            recent = db.scalars(
-                select(AppVersion.prompt).where(AppVersion.app_id == app.id, AppVersion.version_number > 1)
-                .order_by(AppVersion.version_number.desc()).limit(5)
-            )
-            project = {
-                "original_request": app.original_prompt,
-                "requirements": requirements.model_dump(mode="json"),
-                "recent_changes": list(recent),
-            }
-    return await clarify_requirements(request, project)
+    return await clarify_requirements(request)
 
 
 def to_generation_response(result) -> GenerationResponse:

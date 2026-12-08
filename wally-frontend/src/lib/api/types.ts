@@ -29,8 +29,6 @@ export interface ClarificationRequest {
   provider: LLMProvider
   api_key: string
   style?: StyleSelection
-  app_id?: string
-  base_version_id?: string
 }
 
 export interface ClarificationResponse {

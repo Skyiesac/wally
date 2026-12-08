@@ -38,12 +38,12 @@ def question(text):
 
 
 class GuidedRequirementsTest(unittest.IsolatedAsyncioTestCase):
-    async def analyze(self, payload, project=None, **settings):
+    async def analyze(self, payload, **settings):
         provider = FakeProvider(payload)
         request = ClarificationRequest(prompt="Create an app for scheduling pickups.",
                                        provider="openai", api_key="test", **settings)
         with patch("app.generation.requirements.get_provider", return_value=provider):
-            result = await clarify_requirements(request, project)
+            result = await clarify_requirements(request)
         return result, provider
 
     async def test_initial_questions_and_auto_style_use_one_structured_call(self):
@@ -63,14 +63,13 @@ class GuidedRequirementsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.style_id)
         self.assertEqual(json.loads(provider.generate.await_args.args[0])["style_selection"], "luxury")
 
-    async def test_followup_can_ask_one_question_and_has_the_saved_requirements(self):
-        project = {"requirements": {"style_id": "luxury"}, "original_request": "A ride scheduler"}
+    async def test_followup_skips_clarification_without_calling_the_provider(self):
         response, provider = await self.analyze(
             json.dumps({"questions": [question("Who should be able to reschedule?")], "style_id": None}),
-            project=project,
+            app_id="existing-app", base_version_id="existing-version",
         )
-        self.assertEqual(len(response.questions), 1)
-        self.assertEqual(json.loads(provider.generate.await_args.args[0])["project"], project)
+        self.assertEqual(response.questions, [])
+        provider.generate.assert_not_called()
 
     async def test_bad_json_or_invalid_initial_question_count_allows_fallback(self):
         for raw in ("Here is your result", json.dumps({"questions": [question("Who is it for?")], "style_id": None})):

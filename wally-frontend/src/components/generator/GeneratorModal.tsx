@@ -66,8 +66,25 @@ type PendingPrompt = {
   styleId: string | null
   questions: ClarificationQuestion[]
   credentials: { provider: LLMProvider; api_key: string }
-  target?: { appId: string; id: string }
 }
+type WorkspaceSession = {
+  prompt: string
+  appName: string
+  provider: LLMProvider
+  style: StyleSelection
+  tab: 'Preview' | 'Code'
+  mobilePanel: 'Chat' | 'Workspace'
+  chatWidth: number
+  route: string
+  editMode: boolean
+  selectedWidget?: string
+  sourcePath: string
+  sourceDraft?: SourceDraft
+  apk?: { id: string; revisionId: string }
+  lastAction?: { id: string; base: string; action: WorkspaceEditRequest['action'] }
+}
+
+const workspaceSessionKey = (id?: string) => `wally:workspace:${id ? `app:${id}` : 'draft'}`
 
 export default function GeneratorModal({ open, ...props }: BuilderProps & { open: boolean }) {
   return open ? <BuilderWorkspace {...props} /> : null
@@ -98,16 +115,19 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   const [editMode, setEditMode] = useState(false)
   const [selectedWidget, setSelectedWidget] = useState<string>()
   const [sourceTarget, setSourceTarget] = useState<{ path: string; line: number }>()
+  const [sourcePath, setSourcePath] = useState('lib/main.dart')
   const [sourceDraft, setSourceDraft] = useState<SourceDraft>()
-  const [lastAction, setLastAction] = useState<{ id: string; base: string; action: WorkspaceEditRequest['action'] }>()
-  const [apk, setApk] = useState<{ id: string; revisionId: string }>()
+  const [lastAction, setLastAction] = useState<WorkspaceSession['lastAction']>()
+  const [apk, setApk] = useState<WorkspaceSession['apk']>()
+  const [currentRoute, setCurrentRoute] = useState('')
+  const [sessionRestored, setSessionRestored] = useState(false)
+  const openingAppId = useRef(initialAppId)
   const mounted = useRef(false)
   const submitting = useRef(false)
   const analysisRequest = useRef<{ pending: PendingPrompt; controller: AbortController }>()
   const requestedPreview = useRef<string>()
   const requestedMap = useRef<string>()
   const requestedLive = useRef<string>()
-  const currentRoute = useRef('')
   const initialCredentials = useRef<{provider: LLMProvider; api_key: string}>()
   const conversation = useRef<HTMLDivElement>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
@@ -155,6 +175,46 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   const canEditFrame = !!version?.previewId && !!displayedId && !updatingFrame
   const name = info?.name || appName.trim() || 'My Wally App'
   const credentials = { provider, api_key: apiKey.trim() }
+
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem(workspaceSessionKey(openingAppId.current))
+      if (!saved) return
+      const session = JSON.parse(saved) as WorkspaceSession
+      setPrompt((current) => current || session.prompt || '')
+      if (session.appName) setAppName(session.appName)
+      if (LLM_PROVIDERS.some(({ value }) => value === session.provider)) setProvider(session.provider)
+      setStyle((current) => current === 'auto' ? session.style ?? current : current)
+      if (session.tab === 'Code') setTab('Code')
+      if (session.mobilePanel === 'Workspace') setMobilePanel('Workspace')
+      if (Number.isFinite(session.chatWidth)) resizeChat(session.chatWidth)
+      if (session.route?.startsWith('#/') && session.route.length <= 1000) setCurrentRoute(session.route)
+      if (session.editMode === true) setEditMode(true)
+      setSelectedWidget(session.selectedWidget)
+      if (session.sourcePath) setSourcePath(session.sourcePath)
+      setSourceDraft(session.sourceDraft)
+      setApk(session.apk)
+      setLastAction(session.lastAction)
+    } catch {
+      // The workspace can still load when browser storage is unavailable.
+    } finally {
+      setSessionRestored(true)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!sessionRestored) return
+    const session: WorkspaceSession = {
+      prompt, appName, provider, style, tab, mobilePanel, chatWidth, route: currentRoute,
+      editMode, selectedWidget, sourcePath, sourceDraft, apk, lastAction,
+    }
+    try {
+      window.sessionStorage.setItem(workspaceSessionKey(appId), JSON.stringify(session))
+    } catch {
+      // An unavailable or full browser store does not block editing.
+    }
+  }, [sessionRestored, appId, prompt, appName, provider, style, tab, mobilePanel, chatWidth, currentRoute,
+    editMode, selectedWidget, sourcePath, sourceDraft, apk, lastAction])
 
   useEffect(() => {
     mounted.current = true
@@ -258,19 +318,25 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
       return
     }
     setSettingsOpen(false)
+    if (version) {
+      setPrompt('')
+      if (!await queueProjectAction({ action: 'edit', prompt: request, ...credentials }, version.id, version.appId)) {
+        setPrompt(request)
+      }
+      return
+    }
     submitting.current = true
     setAnalyzing(true)
     const pending: PendingPrompt = {
-      request, credentials, target: version,
-      styleId: !version && style !== 'auto' ? style : null,
+      request, credentials,
+      styleId: style !== 'auto' ? style : null,
       questions: [],
     }
     const controller = new AbortController()
     analysisRequest.current = { pending, controller }
     try {
       const result = await apiClient.clarify({
-        prompt: request, ...credentials,
-        ...(version ? { app_id: version.appId, base_version_id: version.id } : { style }),
+        prompt: request, ...credentials, style,
       }, controller.signal)
       if (result.available) {
         pending.styleId = pending.styleId ?? result.style_id
@@ -308,15 +374,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   }
 
   async function generateFromPrompt(pending: PendingPrompt, answers: RequirementAnswer[]) {
-    const { request, credentials: requestedCredentials, styleId, target } = pending
-    setPrompt('')
-    if (target) {
-      if (!await queueProjectAction({
-        action: 'edit', prompt: request, ...requestedCredentials,
-        clarification_answers: answers, style_id: styleId,
-      }, target.id, target.appId)) setPrompt(request)
-      return
-    }
+    const { request, credentials: requestedCredentials, styleId } = pending
 
     const requirements = { style_id: styleId, answers }
     submitting.current = true
@@ -339,6 +397,12 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
         requirements,
       })
       if (!mounted.current) return
+      try {
+        window.sessionStorage.removeItem(workspaceSessionKey())
+      } catch {
+        // The project is saved even if the local draft cannot be cleared.
+      }
+      setPrompt('')
       initialCredentials.current = requestedCredentials
       setAppId(app.id)
       onAppOpen?.(app.id)
@@ -718,20 +782,8 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
               </ol>
             </div>
 
-            {clarification && (
-              <div className="max-h-[52dvh] shrink-0 overflow-y-auto border-t border-[#edd3bf] px-3 py-2">
-                <ClarificationPanel questions={clarification.questions} onFinish={finishClarification}
-                  onCancel={() => setClarification(undefined)} finishLabel="Apply change" />
-              </div>
-            )}
             <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }}
               className="shrink-0 border-t border-[#edd9c7] bg-[#fff7ee] p-3 sm:px-4">
-              {analyzing && (
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-clay-800">
-                  <p role="status">Checking requirements…</p>
-                  <button type="button" onClick={skipAnalysis} className="underline">Continue without questions</button>
-                </div>
-              )}
               {dirtyCode && (
                 <p className="mb-2 text-xs text-clay-800">Save or discard your Dart draft to continue.</p>
               )}
@@ -745,7 +797,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                       void sendPrompt()
                     }
                   }}
-                  placeholder={version ? 'Ask Wally to make changes…' : 'Describe the app you want to build…'}
+                  placeholder={version ? 'Ask about your app or request a change…' : 'Describe the app you want to build…'}
                   className="!block !border-0 !bg-transparent !px-2 !py-1.5 text-sm !shadow-none !ring-0"
                 />
                 <button type="submit" disabled={!canSend || !prompt.trim()}
@@ -889,7 +941,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
               <div hidden={tab !== 'Preview'}
                 onClick={(event) => { if (event.target === event.currentTarget) setSelectedWidget(undefined) }}
                 className={`relative min-h-0 flex-1 overflow-y-auto px-4 py-8 sm:px-6 ${resizing ? 'pointer-events-none' : ''}`}>
-                {Array.from(new Set([displayedId, version?.previewId].filter((id): id is string => !!id))).map((id) => {
+                {sessionRestored && Array.from(new Set([displayedId, version?.previewId].filter((id): id is string => !!id))).map((id) => {
                   const candidate = id === version?.previewId
                   const staging = candidate && updatingFrame
                   const framePreview = candidate ? preview : currentPreview
@@ -900,8 +952,8 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                       <FlutterPreview key={previewAttempts[id] ?? 0}
                         preview={framePreview} deviceFrame
                         interactive={!staging}
-                        route={currentRoute.current}
-                        onRouteChange={staging ? undefined : (route) => { currentRoute.current = route }}
+                        route={currentRoute}
+                        onRouteChange={staging ? undefined : setCurrentRoute}
                         onFrameReady={candidate ? () => { setDisplayedId(id); setFailedPreview(undefined) } : undefined}
                         onFrameError={staging ? () => setFailedPreview(id) : undefined}
                         visual={{
@@ -955,7 +1007,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                   <div className="relative z-10 mx-auto mb-3 w-fit rounded-lg bg-[#fff8ef] px-3 py-2 text-sm text-clay-900">
                     <p role="alert">The updated preview couldn’t load.</p>
                     <button type="button" className="underline" onClick={() => {
-                      currentRoute.current = ''
+                      setCurrentRoute('')
                       setFailedPreview(undefined)
                       setPreviewAttempts((attempts) => ({ ...attempts, [failedPreview]: (attempts[failedPreview] ?? 0) + 1 }))
                     }}>Reload updated preview</button>
@@ -983,7 +1035,8 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                   <ProjectSourceView appId={version.appId} revisionId={version.id} previewId={version.previewId}
                     buildId={apk?.id}
                     buildReady={buildStatus === 'SUCCESS'} active={tab === 'Code'}
-                    sourceTarget={sourceTarget} draft={sourceDraft} onDraft={setSourceDraft}
+                    filePath={sourcePath} onFilePath={setSourcePath} sourceTarget={sourceTarget}
+                    draft={sourceDraft} onDraft={setSourceDraft}
                     onSave={saveCode} busy={busy} />
                 ) : (
                   <p className="py-12 text-center text-sm text-clay-800">Your generated Dart code will appear here.</p>

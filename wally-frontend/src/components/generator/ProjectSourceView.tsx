@@ -122,7 +122,8 @@ function ExplorerIcon({ name, className = '' }: {
 }
 
 export function ProjectSourceView({
-  appId, revisionId, previewId, buildId, buildReady, active, sourceTarget, draft, onDraft, onSave, busy,
+  appId, revisionId, previewId, buildId, buildReady, active, filePath, onFilePath, sourceTarget,
+  draft, onDraft, onSave, busy,
 }: {
   appId: string
   revisionId: string
@@ -130,13 +131,14 @@ export function ProjectSourceView({
   buildId?: string
   buildReady: boolean
   active: boolean
+  filePath: string
+  onFilePath: (path: string) => void
   sourceTarget?: { path: string; line: number }
   draft?: SourceDraft
   onDraft: (draft?: SourceDraft) => void
   onSave: (draft: SourceDraft) => void
   busy: boolean
 }) {
-  const [filePath, setFilePath] = useState('lib/main.dart')
   const sourceView = useRef<HTMLPreElement>(null)
   const [choice, setChoice] = useState<{ buildId: string; scope: ProjectScope }>()
   const completedBuild = buildReady ? buildId : undefined
@@ -162,9 +164,9 @@ export function ProjectSourceView({
     ?? files?.[0]
   useEffect(() => {
     if (!sourceTarget) return
-    setFilePath(sourceTarget.path)
+    onFilePath(sourceTarget.path)
     if (completedBuild) setChoice({ buildId: completedBuild, scope: 'current' })
-  }, [sourceTarget, completedBuild])
+  }, [sourceTarget, completedBuild, onFilePath])
 
   useEffect(() => {
     if (active && sourceTarget?.path === file?.path) {
@@ -220,7 +222,7 @@ export function ProjectSourceView({
                 Explorer
               </p>
               <div className="w-max min-w-full">
-                <FileTree paths={paths} selected={file.path} onSelect={setFilePath} />
+                <FileTree paths={paths} selected={file.path} onSelect={onFilePath} />
               </div>
             </nav>
             <div className="flex max-h-[62vh] min-w-0 flex-col">
@@ -238,7 +240,7 @@ export function ProjectSourceView({
                   ) : draft ? (
                     <button type="button" className="underline" onClick={() => {
                       if (completedBuild) setChoice({ buildId: completedBuild, scope: 'current' })
-                      setFilePath(draft.path)
+                      onFilePath(draft.path)
                     }}>Open Dart draft</button>
                   ) : canEdit && file.text != null && (
                     <button type="button" className="underline disabled:opacity-40" disabled={busy}

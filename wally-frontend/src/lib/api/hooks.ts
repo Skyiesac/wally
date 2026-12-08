@@ -94,7 +94,7 @@ export function useBuild(buildId: string | null) {
     refetchInterval: (query) => {
       // Poll every 5 seconds while a build is in progress
       const status = query.state.data?.status
-      if (status === 'BUILDING' || status === 'QUEUED') {
+      if (status === 'PENDING' || status === 'QUEUED' || status === 'BUILDING') {
         return 5000
       }
       return false

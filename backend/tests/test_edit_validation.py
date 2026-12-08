@@ -1,8 +1,15 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import Base
+from app.models.app_models import App, AppEdit, AppVersion, User
 from app.tasks import edit_tasks
 
 
@@ -48,3 +55,44 @@ class EditValidationTest(unittest.TestCase):
     def test_docker_runner_uses_its_compatible_web_build_flags(self):
         _, web = self.commands_for("preview", runner="docker")
         self.assertNotIn("--no-wasm-dry-run", web)
+
+    def test_how_to_question_records_an_answer_without_building_or_creating_a_version(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        sessions = sessionmaker(engine)
+        Base.metadata.create_all(engine)
+        source = """
+class Menu extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) => const Text('Coffee: 5');
+}
+"""
+        edit_id = str(uuid4())
+        with sessions.begin() as db:
+            db.add(User(id="owner", email="fixture@example.invalid"))
+            db.add(App(id="menu", user_id="owner", name="Menu", package_name="fixture.menu",
+                       original_prompt="A menu for my hotel", generated_code=source))
+            db.add(AppVersion(id="current", app_id="menu", version_number=1, prompt="A menu for my hotel",
+                              generated_code=source, generation_metadata={"preview_id": "working-preview"}))
+            db.add(AppEdit(id=edit_id, app_id="menu", base_version_id="current", action="edit",
+                           prompt="How can I as an admin change the price?", message="Queued"))
+
+        provider = AsyncMock()
+        answer = "The app has no admin price editor. The current price is set in the Dart source."
+        provider.generate.return_value = json.dumps({"answer": answer})
+        with (
+            patch.object(edit_tasks, "SessionLocal", sessions),
+            patch("app.generation.project_editor.get_provider", return_value=provider),
+            patch.object(edit_tasks, "stage_preview") as stage,
+            patch.object(edit_tasks, "_validate_and_render") as render,
+        ):
+            edit_tasks.edit_app_project.run(edit_id, "openai", "fixture")
+
+        provider.generate.assert_awaited_once()
+        stage.assert_not_called()
+        render.assert_not_called()
+        with sessions() as db:
+            job = db.get(AppEdit, edit_id)
+            self.assertEqual((job.status, job.message), ("success", answer))
+            self.assertEqual(edit_tasks.latest_app_version(db, "menu").id, "current")
+            self.assertEqual(db.get(AppVersion, "current").generation_metadata["preview_id"], "working-preview")

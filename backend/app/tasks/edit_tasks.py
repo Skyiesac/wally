@@ -123,6 +123,14 @@ def _plan(files: dict, history: list, prompt: str, provider: str, key: str, feed
     return asyncio.run(request())
 
 
+def _apply_style(files: dict[str, str], style_id: StyleId) -> dict[str, str]:
+    return {
+        **files,
+        THEME_PATH: render_theme(style_id),
+        "lib/main.dart": attach_default_theme(files["lib/main.dart"]),
+    }
+
+
 @celery_app.task(ignore_result=True)
 def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | None = None) -> None:
     project = Path("/tmp/builds") / edit_id
@@ -164,7 +172,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                              for version in previous_versions if (previous_prompt := legacy_prompt(version)))
                 history.extend({"request": text, "reply": message} for _, text, message in sorted(turns)[-8:])
 
-        if action != "map":
+        if action not in {"map", "edit"}:
             stage_preview(edit_id)
         TemplateManager(FLUTTER_TEMPLATE_DIR).prepare_project(config, str(project))
         if action == "live":
@@ -218,11 +226,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             restyling = bool(requested_preset and requested_preset != requirements.style_id)
             if restyling and requested_preset:
                 requirements.style_id = requested_preset
-                files = {
-                    **files,
-                    THEME_PATH: render_theme(requested_preset),
-                    "lib/main.dart": attach_default_theme(files["lib/main.dart"]),
-                }
+                files = _apply_style(files, requested_preset)
             requirements.followup_answers = [*requirements.followup_answers, *answers][-24:]
             design_context = {
                 **requirements.context(),
@@ -235,13 +239,34 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 raise
             except Exception as error:
                 raise ProjectEditError(GenerationOrchestrator._provider_error_message(provider, error)) from error
+            if plan.answer and not requested_preset:
+                with SessionLocal.begin() as db:
+                    db.scalar(select(App).where(App.id == app_id).with_for_update())
+                    job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
+                    if job:
+                        expire_edit(job)
+                    if job is None or job.status != "working":
+                        return
+                    latest = latest_app_version(db, app_id)
+                    if latest is None or latest.id != base_id:
+                        raise ProjectEditError("Another change was saved first. Review the latest version and try again.")
+                    job.status = "success"
+                    job.message = plan.answer
+                    job.payload = {}
+                return
+            files = revised
+            if not requested_preset and plan.style_id and plan.style_id != requirements.style_id:
+                restyling = True
+                requirements.style_id = plan.style_id
+                files = _apply_style(files, plan.style_id)
+                design_context.update(requirements.context(), requested_preset=plan.style_id)
             if not plan.changes and (not restyling or not has_style_theme(files)):
                 raise ProjectEditError(plan.summary or "Wally couldn’t find a change to apply.")
-            files = revised
             if plan.changes and plan.summary:
                 reply = plan.summary
             else:
                 reply = "Updated your app’s style." if restyling else "Updated your app."
+            stage_preview(edit_id)
         elif action in {"text", "code", "visual"}:
             if action == "visual":
                 if settings.BUILD_RUNNER != "local":
@@ -390,7 +415,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             logger.warning("Project edit %s failed Flutter validation: %s", edit_id, (error.output or "")[-2000:])
             diagnostics = _dart_compiler_diagnostics(error.output or "")
             detail = next((line for line in diagnostics if "lib/" in line), "")
-            message = f"Flutter couldn’t compile this version. {detail[:300] or 'Try rephrasing the change.'}"
+            message = f"Flutter rejected the proposed change. Your saved version is unchanged. {detail[:300]}".rstrip()
         else:
             logger.exception("Project edit %s failed", edit_id)
             message = "Wally couldn’t complete this request. Try again."
