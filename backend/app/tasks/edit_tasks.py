@@ -7,8 +7,9 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from app.build import visual_preview
+from app.build import live_preview, visual_preview
 from app.build.project_source import app_project_config, latest_app_version
+from app.build.style_theme import THEME_PATH, attach_default_theme, has_style_theme, render_theme
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.config import settings
 from app.database import SessionLocal
@@ -16,16 +17,17 @@ from app.generation.orchestrator import GenerationOrchestrator
 from app.generation.project_editor import (
     ProjectChange, ProjectEditError, apply_changes, project_inputs, propose_edit,
 )
+from app.generation.requirements import ProjectRequirements, RequirementAnswer
+from app.generation.styles import StyleId
 from app.models.app_models import App, AppEdit, AppVersion, generate_uuid
 from app.tasks.build_tasks import (
-    PREVIEW_ROOT, _compile_preview, _compiler_error_summary, _dart_compiler_diagnostics,
+    FLUTTER_WEB_PREVIEW_COMMAND, PREVIEW_ROOT, _compile_preview, _compiler_error_summary, _dart_compiler_diagnostics,
     _docker_build_command, _run_preview_command, stage_preview,
 )
 from app.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 WIDGET = "lib/generated_app.dart"
-ANDROID_VALIDATION_ACTIONS = {"edit", "code", "restore"}
 REPAIR_TIMEOUT = 120
 REPAIR_TIMEOUT_MESSAGE = "The AI provider didn’t finish the Flutter repair in time. Try again or choose a different model."
 
@@ -71,14 +73,8 @@ def _validate_and_render(
         _run_preview_command(
             _command(project, "flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib"), project,
         )
-    # Visual operations change Dart source in the existing project. The APK
-    # build validates and packages that revision when the user requests it.
-    if action in ANDROID_VALIDATION_ACTIONS:
-        _run_preview_command(
-            _command(project, "flutter build apk --release --no-pub"), project, timeout=settings.BUILD_TIMEOUT // 2,
-        )
     local = settings.BUILD_RUNNER == "local"
-    web_command = "flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none"
+    web_command = FLUTTER_WEB_PREVIEW_COMMAND
     if local:
         web_command += " --no-wasm-dry-run"
     _compile_preview(_command(project, web_command), project, False, preview_id, visual=local)
@@ -117,9 +113,12 @@ def _progress(edit_id: str, message: str, *, repairing: bool = False) -> None:
         raise ProjectEditError("This request is no longer active.")
 
 
-def _plan(files: dict, history: list, prompt: str, provider: str, key: str, feedback: str = "", *, timeout: int = 300):
+def _plan(files: dict, history: list, prompt: str, provider: str, key: str, feedback: str = "", *,
+          timeout: int = 300, requirements: dict | None = None):
     async def request():
-        return await asyncio.wait_for(propose_edit(files, history, prompt, provider, key, feedback), timeout=timeout)
+        return await asyncio.wait_for(
+            propose_edit(files, history, prompt, provider, key, feedback, requirements=requirements), timeout=timeout,
+        )
 
     return asyncio.run(request())
 
@@ -130,6 +129,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
     preview = PREVIEW_ROOT / edit_id
     published = False
     claimed = False
+    live_session = None
     try:
         with SessionLocal.begin() as db:
             job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
@@ -150,12 +150,13 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             action, prompt, payload = job.action, job.prompt, job.payload
             app_id, base_id = app.id, base.id
             config = app_project_config(db, app, "1.0.0", target)
+            requirements = ProjectRequirements.model_validate((target.generation_metadata or {}).get("requirements", {}))
             history = [{"request": app.original_prompt, "reply": "App created."}]
             if action == "edit":
                 previous_versions = db.scalars(select(AppVersion).where(AppVersion.app_id == app_id)
                                                .order_by(AppVersion.version_number.desc()).limit(8)).all()
                 prior = db.scalars(select(AppEdit).where(
-                    AppEdit.app_id == app.id, AppEdit.id != edit_id, AppEdit.action.notin_(("preview", "map")),
+                    AppEdit.app_id == app.id, AppEdit.id != edit_id, AppEdit.action.notin_(("preview", "map", "live")),
                     AppEdit.status.in_(("success", "error")),
                 ).order_by(AppEdit.created_at.desc()).limit(8)).all()
                 turns = [(entry.created_at, entry.prompt, entry.message) for entry in prior]
@@ -166,6 +167,26 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
         if action != "map":
             stage_preview(edit_id)
         TemplateManager(FLUTTER_TEMPLATE_DIR).prepare_project(config, str(project))
+        if action == "live":
+            if settings.BUILD_RUNNER != "local":
+                raise live_preview.LivePreviewUnavailable("This worker cannot run a live Flutter preview.")
+            _progress(edit_id, "Starting the live Flutter preview…")
+            _run_preview_command(_command(project, "flutter pub get"), project)
+            if not visual_preview.instrument(project):
+                raise live_preview.LivePreviewUnavailable("Wally couldn’t map this project for live editing.")
+            live_session = live_preview.start(PREVIEW_ROOT, app_id, base_id, project)
+            with SessionLocal.begin() as db:
+                db.scalar(select(App).where(App.id == app_id).with_for_update())
+                job = db.get(AppEdit, edit_id)
+                latest = latest_app_version(db, app_id)
+                if job is None or job.status != "working" or latest is None or latest.id != base_id:
+                    return
+                live_preview.publish(preview, live_session, base_id, live_session.project / "web" / visual_preview.MANIFEST)
+                job.status = "success"
+                job.message = "Live Flutter preview ready."
+                job.payload = {}
+            published = True
+            return
         if action == "map":
             if settings.BUILD_RUNNER != "local":
                 raise ProjectEditError("Visual editing requires the worker’s local Flutter SDK.")
@@ -189,17 +210,38 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             "text": "Saved the text changes.", "code": "Saved the Dart source.",
             "visual": "Saved the visual change.", "undo": "Undid the visual change.", "redo": "Redid the visual change.",
         }.get(action)
+        design_context = None
+        restyling = False
         if action == "edit":
+            answers = [RequirementAnswer.model_validate(answer) for answer in payload.get("clarification_answers", [])]
+            requested_preset = StyleId(payload["style_id"]) if payload.get("style_id") else None
+            restyling = bool(requested_preset and requested_preset != requirements.style_id)
+            if restyling and requested_preset:
+                requirements.style_id = requested_preset
+                files = {
+                    **files,
+                    THEME_PATH: render_theme(requested_preset),
+                    "lib/main.dart": attach_default_theme(files["lib/main.dart"]),
+                }
+            requirements.followup_answers = [*requirements.followup_answers, *answers][-24:]
+            design_context = {
+                **requirements.context(),
+                "answers_for_this_request": [answer.model_dump() for answer in answers],
+                "requested_preset": requested_preset,
+            }
             try:
-                plan, revised = _plan(files, history, prompt, provider, api_key)
+                plan, revised = _plan(files, history, prompt, provider, api_key, requirements=design_context)
             except ProjectEditError:
                 raise
             except Exception as error:
                 raise ProjectEditError(GenerationOrchestrator._provider_error_message(provider, error)) from error
-            if not plan.changes:
+            if not plan.changes and (not restyling or not has_style_theme(files)):
                 raise ProjectEditError(plan.summary or "Wally couldn’t find a change to apply.")
             files = revised
-            reply = plan.summary or "Updated your app."
+            if plan.changes and plan.summary:
+                reply = plan.summary
+            else:
+                reply = "Updated your app’s style." if restyling else "Updated your app."
         elif action in {"text", "code", "visual"}:
             if action == "visual":
                 if settings.BUILD_RUNNER != "local":
@@ -214,6 +256,14 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             source = files.get(path)
             if source is None:
                 raise ProjectEditError("This Dart file does not exist in the current version.")
+            if replacement == source and action == "visual":
+                with SessionLocal.begin() as db:
+                    job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
+                    if job and job.status == "working":
+                        job.status = "success"
+                        job.message = "No changes to save."
+                        job.payload = {}
+                return
             if replacement == source:
                 raise ProjectEditError("There are no changes to save.")
             files = apply_changes(
@@ -222,15 +272,28 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             )
 
         _write_changes(project, original, files)
-        if action in ANDROID_VALIDATION_ACTIONS:
-            message = "Checking Flutter for web and Android…"
-        elif action == "preview":
+        resident = live_preview.for_revision(app_id, base_id) if action in live_preview.LIVE_ACTIONS else None
+        if resident:
+            if action != "visual":
+                _run_preview_command(_command(project, "flutter pub get"), project)
+            originals = visual_preview.instrument(project)
+            if originals:
+                _progress(edit_id, "Hot restarting the Flutter preview…")
+                try:
+                    live_preview.restart_from(resident, project)
+                    live_session = resident
+                except live_preview.LivePreviewUnavailable as error:
+                    logger.info("Live restart unavailable for %s: %s", edit_id, error)
+                finally:
+                    visual_preview.restore(project, originals, keep_manifest=live_session is not None)
+        if action == "preview":
             message = "Preparing the browser preview…"
         else:
             message = "Checking Dart and rebuilding the browser preview…"
-        _progress(edit_id, message)
         try:
-            _validate_and_render(project, edit_id, action=action, dependencies_ready=action == "visual")
+            if live_session is None:
+                _progress(edit_id, message)
+                _validate_and_render(project, edit_id, action=action, dependencies_ready=action == "visual")
         except subprocess.CalledProcessError as error:
             if action not in {"edit", "preview"} or not api_key:
                 raise
@@ -238,7 +301,8 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             logger.info("Project edit %s needs a Flutter repair: %s", edit_id, output[:1500])
             _progress(edit_id, "Asking the AI provider to repair a Flutter error…", repairing=True)
             try:
-                plan, repaired = _plan(files, history, prompt, provider, api_key, output, timeout=REPAIR_TIMEOUT)
+                plan, repaired = _plan(files, history, prompt, provider, api_key, output,
+                                       timeout=REPAIR_TIMEOUT, requirements=design_context)
             except TimeoutError as repair_error:
                 raise ProjectEditError(REPAIR_TIMEOUT_MESSAGE) from repair_error
             except ProjectEditError:
@@ -268,8 +332,11 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
         lock = project / "pubspec.lock"
         if lock.is_file():
             overrides["pubspec.lock"] = lock.read_text()
+        if restyling and not has_style_theme(files):
+            raise ProjectEditError("Wally couldn’t connect the selected style to the Flutter app.")
 
-        (project / "build/web").rename(preview / "web")
+        if live_session is None:
+            (project / "build/web").rename(preview / "web")
         with SessionLocal.begin() as db:
             locked_app = db.scalar(select(App).where(App.id == app_id).with_for_update())
             job = db.get(AppEdit, edit_id)
@@ -281,7 +348,12 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             if locked_app is None or latest is None or latest.id != base_id:
                 raise ProjectEditError("Another change was saved first. Review the latest version and try again.")
             metadata = {**(latest.generation_metadata or {}), "project_files": overrides, "preview_id": edit_id}
+            if requirements.style_id or requirements.answers or requirements.followup_answers:
+                metadata["requirements"] = requirements.model_dump(mode="json")
+            else:
+                metadata.pop("requirements", None)
             if action == "preview" and not delta:
+                live_preview.use_compiled_preview(PREVIEW_ROOT, app_id, base_id)
                 latest.generation_metadata = metadata
             else:
                 undo = metadata.get("visual_undo", [])
@@ -295,8 +367,11 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 else:
                     undo, redo = [], []
                 metadata.update(edit_id=edit_id, visual_undo=undo, visual_redo=redo)
+                new_version_id = generate_uuid()
+                if live_session:
+                    live_preview.publish(preview, live_session, new_version_id, project / "web" / visual_preview.MANIFEST)
                 db.add(AppVersion(
-                    id=generate_uuid(), app_id=app_id, version_number=latest.version_number + 1,
+                    id=new_version_id, app_id=app_id, version_number=latest.version_number + 1,
                     prompt=prompt[:2000], generated_code=config.generated_code, generation_metadata=metadata,
                 ))
                 locked_app.generated_code = config.generated_code
@@ -306,7 +381,8 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             job.payload = {}
         published = True
     except Exception as error:
-        if isinstance(error, (ProjectEditError, visual_preview.VisualEditError)):
+        if isinstance(error, (ProjectEditError, visual_preview.VisualEditError,
+                              live_preview.LiveCompileError, live_preview.LivePreviewUnavailable)):
             message = str(error)
         elif isinstance(error, subprocess.TimeoutExpired):
             message = "Flutter took too long to check this change. Try a smaller request."
@@ -325,6 +401,8 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 job.message = message
                 job.payload = {}
     finally:
+        if live_session and not published:
+            live_session.close()
         if claimed:
             shutil.rmtree(project, ignore_errors=True)
         if claimed and not published:

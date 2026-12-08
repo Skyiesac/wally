@@ -1,11 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/element/type.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
+import 'package:analyzer/src/dart/analysis/analysis_context_collection.dart';
+import 'package:analyzer/src/dart/analysis/file_byte_store.dart';
 import 'package:crypto/crypto.dart';
 
 import 'visual_widget_properties.dart';
@@ -87,9 +88,11 @@ Future<void> main(List<String> args) async {
           for (final key in ['widget', 'target'])
             if (published![request[key]]?['path'] case final String path) path,
         };
-  final contexts = AnalysisContextCollection(
+  final cache = Platform.environment['WALLY_ANALYZER_CACHE'];
+  final contexts = AnalysisContextCollectionImpl(
     includedPaths: ['$project/lib'],
     sdkPath: '$sdk/bin/cache/dart-sdk',
+    byteStore: cache == null ? null : FileByteStore(cache),
   );
   try {
     final sites = <String, Site>{};

@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.build.template_manager import ProjectConfig
+from app.generation.requirements import ProjectRequirements
 from app.models.app_models import App, AppVersion, Build
 from app.validation.validators import validate_dart_code
 
@@ -50,7 +51,9 @@ def app_project_config(
 ) -> ProjectConfig:
     revision = revision or latest_app_version(db, app.id)
     source = revision.generated_code if revision else app.generated_code
-    project_files = (revision.generation_metadata or {}).get("project_files", {}) if revision else {}
+    metadata = (revision.generation_metadata or {}) if revision else {}
+    project_files = metadata.get("project_files", {})
+    requirements = ProjectRequirements.model_validate(metadata.get("requirements", {}))
     component_name = validate_dart_code(source).component_name
     if component_name is None:
         raise ValueError("Generated code has no widget class")
@@ -64,6 +67,7 @@ def app_project_config(
         version=version,
         build_number=(last_build or 0) + 1,
         project_files=project_files,
+        style_id=requirements.style_id,
     )
 
 

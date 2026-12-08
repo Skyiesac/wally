@@ -1,0 +1,74 @@
+[
+  {
+    "id": "minimalist", "name": "Minimalist", "description": "Quiet, spacious layouts.",
+    "colors": {"primary": "#292622", "on_primary": "#FFFFFF", "accent": "#5F6B5B", "surface": "#FFFFFF", "background": "#F7F6F3", "on_surface": "#292622", "outline": "#D8D4CC"},
+    "typography": {"family": "sans-serif", "heading_weight": 600, "body_size": 15, "tracking": 0.0},
+    "spacing": {"unit": 8, "page": 24}, "shape": {"radius": 10, "border": 1}, "elevation": 0,
+    "components": "Hairline separators, restrained filled actions and open sections. Use generous negative space and a clear typographic hierarchy.",
+    "animation": {"duration_ms": 160, "guidance": "Use a short fade only for meaningful transitions."}
+  },
+  {
+    "id": "luxury", "name": "Luxury", "description": "Editorial type and warm metallic details.",
+    "colors": {"primary": "#D7B879", "on_primary": "#21180D", "accent": "#CBA975", "surface": "#211D19", "background": "#171411", "on_surface": "#F6EDDF", "outline": "#8D795A"},
+    "typography": {"family": "serif", "heading_weight": 500, "body_size": 15, "tracking": 0.15},
+    "spacing": {"unit": 8, "page": 24}, "shape": {"radius": 8, "border": 1}, "elevation": 1,
+    "components": "Use editorial headings, thin accent rules, elegant outlined buttons and generous padding. Give large content room to breathe.",
+    "animation": {"duration_ms": 280, "guidance": "Use a gentle fade and slow ease-out for navigation."}
+  },
+  {
+    "id": "playful", "name": "Playful", "description": "Bright accents and friendly shapes.",
+    "colors": {"primary": "#922A65", "on_primary": "#FFFFFF", "accent": "#266D67", "surface": "#FFFDF5", "background": "#FFF3CA", "on_surface": "#29223A", "outline": "#AE7596"},
+    "typography": {"family": "sans-serif", "heading_weight": 800, "body_size": 16, "tracking": 0.15},
+    "spacing": {"unit": 8, "page": 20}, "shape": {"radius": 24, "border": 1}, "elevation": 2,
+    "components": "Use pill controls, rounded panels and distinct pastel content groups. Make primary actions large and inviting.",
+    "animation": {"duration_ms": 240, "guidance": "Use brief spring-like feedback on taps and progress without delaying navigation."}
+  },
+  {
+    "id": "futuristic", "name": "Futuristic", "description": "Midnight surfaces and electric accents.",
+    "colors": {"primary": "#64DCEA", "on_primary": "#072232", "accent": "#C6ACFF", "surface": "#16213B", "background": "#0F172B", "on_surface": "#EFF6FF", "outline": "#5262A0"},
+    "typography": {"family": "monospace", "heading_weight": 700, "body_size": 14, "tracking": 0.4},
+    "spacing": {"unit": 6, "page": 18}, "shape": {"radius": 12, "border": 1}, "elevation": 1,
+    "components": "Use precise grid alignment, luminous active states and outlined data panels. Reserve electric accents for interactive or important information.",
+    "animation": {"duration_ms": 180, "guidance": "Use quick fades and directional motion for status changes."}
+  },
+  {
+    "id": "glassmorphism", "name": "Glassmorphism", "description": "Frosted layers over soft color.",
+    "colors": {"primary": "#564CA4", "on_primary": "#FFFFFF", "accent": "#6351A6", "surface": "#F3EFFF", "background": "#E5DEFC", "on_surface": "#27213F", "outline": "#8374B9"},
+    "typography": {"family": "sans-serif", "heading_weight": 600, "body_size": 15, "tracking": 0.1},
+    "spacing": {"unit": 8, "page": 20}, "shape": {"radius": 22, "border": 1}, "elevation": 1,
+    "components": "Layer translucent cards and subtle borders over a softly tinted backdrop. Use selective BackdropFilter blur on small surfaces, with opaque alternatives for legibility.",
+    "animation": {"duration_ms": 240, "guidance": "Cross-fade layers. Avoid animating full-screen blur."}
+  },
+  {
+    "id": "neo-brutalism", "name": "Neo-brutalism", "description": "Bold type, ink borders, and flat color.",
+    "colors": {"primary": "#D7ED52", "on_primary": "#211E19", "accent": "#96394B", "surface": "#FFF9E8", "background": "#F3E6C7", "on_surface": "#211E19", "outline": "#211E19"},
+    "typography": {"family": "sans-serif", "heading_weight": 900, "body_size": 15, "tracking": 0.1},
+    "spacing": {"unit": 8, "page": 20}, "shape": {"radius": 4, "border": 3}, "elevation": 0,
+    "components": "Use chunky borders, flat high-contrast blocks and hard offset shadows on featured components. Keep icons and action labels bold.",
+    "animation": {"duration_ms": 120, "guidance": "Use a small press translation rather than elastic or decorative motion."}
+  },
+  {
+    "id": "material", "name": "Material Design", "description": "Tonal surfaces and familiar controls.",
+    "colors": {"primary": "#5547A1", "on_primary": "#FFFFFF", "accent": "#5C527C", "surface": "#FFFBFF", "background": "#F5EEFD", "on_surface": "#22202B", "outline": "#817794"},
+    "typography": {"family": "sans-serif", "heading_weight": 600, "body_size": 16, "tracking": 0.0},
+    "spacing": {"unit": 8, "page": 16}, "shape": {"radius": 16, "border": 1}, "elevation": 2,
+    "components": "Use Material 3 filled and tonal buttons, rounded inputs, standard navigation and clearly grouped elevations.",
+    "animation": {"duration_ms": 220, "guidance": "Use standard Flutter Material transitions and touch feedback."}
+  },
+  {
+    "id": "retro", "name": "Retro", "description": "Analog warmth and vintage typography.",
+    "colors": {"primary": "#903D21", "on_primary": "#FFFFFF", "accent": "#426550", "surface": "#FFF2D6", "background": "#ECD8AF", "on_surface": "#38261F", "outline": "#87624C"},
+    "typography": {"family": "monospace", "heading_weight": 700, "body_size": 14, "tracking": 0.25},
+    "spacing": {"unit": 8, "page": 20}, "shape": {"radius": 6, "border": 2}, "elevation": 1,
+    "components": "Use squared controls, warm paper tones, analog dividers and retro-inspired labels. Keep texture subtle around text.",
+    "animation": {"duration_ms": 180, "guidance": "Use simple slide or snap transitions inspired by analog controls."}
+  },
+  {
+    "id": "professional", "name": "Professional", "description": "Crisp structure and useful density.",
+    "colors": {"primary": "#285179", "on_primary": "#FFFFFF", "accent": "#266961", "surface": "#FFFFFF", "background": "#EEF2F7", "on_surface": "#152A3E", "outline": "#6E8093"},
+    "typography": {"family": "sans-serif", "heading_weight": 700, "body_size": 14, "tracking": 0.0},
+    "spacing": {"unit": 8, "page": 20}, "shape": {"radius": 10, "border": 1}, "elevation": 1,
+    "components": "Use dense readable lists, clear navigation, subtle card borders and compact status indicators. Make primary actions consistent across screens.",
+    "animation": {"duration_ms": 180, "guidance": "Use quick, understated fades and predictable navigation transitions."}
+  }
+]

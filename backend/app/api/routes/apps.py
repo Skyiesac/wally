@@ -13,6 +13,7 @@ from app.build.project_source import ProjectSource, app_project_config, latest_a
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.database import get_db
 from app.generation.orchestrator import GenerationOrchestrator, GenerationRequest as GenRequest
+from app.generation.requirements import ProjectRequirements
 from app.models.app_models import App, AppEdit, AppVersion, Build, User
 from app.validation.validators import validate_dart_code
 
@@ -35,6 +36,9 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
         package_name=TemplateManager.sanitize_package_name(app_id),
     )
     db.add(app)
+    metadata = {"requirements": request.requirements.model_dump(mode="json")} if (
+        request.requirements.style_id or request.requirements.answers
+    ) else None
     original_code = request.original_generated_code
     if original_code is not None and original_code != request.generated_code:
         db.add(
@@ -44,6 +48,7 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
                 version_number=1,
                 prompt=request.prompt,
                 generated_code=original_code,
+                generation_metadata=metadata,
             )
         )
     else:
@@ -55,6 +60,7 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
             version_number=2 if original_code is not None else 1,
             prompt=request.prompt,
             generated_code=request.generated_code,
+            generation_metadata=metadata,
         )
     )
     db.commit()
@@ -120,6 +126,7 @@ def save_app_source(db: Session, app_id: str, base_source: str, code: str, promp
         version_number=(last_version or 0) + 1,
         prompt=prompt,
         generated_code=code,
+        generation_metadata=latest.generation_metadata if latest else None,
     ))
     db.commit()
     return app
@@ -149,6 +156,10 @@ async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depen
         prompt=combined_prompt,
         provider=request.provider,
         api_key=request.api_key,
+        requirements=ProjectRequirements.model_validate(
+            ((latest.generation_metadata or {}) if (latest := latest_app_version(db, app_id)) else {})
+            .get("requirements", {}),
+        ),
     )
     result = await orchestrator.generate(gen_request)
     if request.save and result.success and result.generated_code is not None:

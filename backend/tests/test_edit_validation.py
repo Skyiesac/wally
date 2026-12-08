@@ -26,7 +26,7 @@ class EditValidationTest(unittest.TestCase):
     def test_visual_edit_checks_dart_and_builds_browser_preview_without_packaging(self):
         commands, web = self.commands_for("visual", dependencies_ready=True)
         self.assertEqual(commands, ["flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib"])
-        self.assertIn("flutter build web --release", web)
+        self.assertIn("flutter build web --debug", web)
         self.assertIn("--no-wasm-dry-run", web)
 
     def test_undo_and_redo_skip_android_packaging(self):
@@ -38,11 +38,12 @@ class EditValidationTest(unittest.TestCase):
                 self.assertTrue(commands[1].startswith("flutter analyze"))
                 self.assertIn("flutter build web", web)
 
-    def test_chat_and_code_changes_still_check_android(self):
+    def test_chat_and_code_changes_do_not_package_android(self):
         for action in ("edit", "code", "restore"):
             with self.subTest(action=action):
-                commands, _ = self.commands_for(action)
-                self.assertIn("flutter build apk --release --no-pub", commands)
+                commands, web = self.commands_for(action)
+                self.assertFalse(any("build apk" in command for command in commands))
+                self.assertIn("flutter build web --debug", web)
 
     def test_docker_runner_uses_its_compatible_web_build_flags(self):
         _, web = self.commands_for("preview", runner="docker")

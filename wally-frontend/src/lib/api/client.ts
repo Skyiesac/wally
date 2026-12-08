@@ -2,6 +2,9 @@ import { API_BASE_URL } from '../constants'
 import type {
   GenerateRequest,
   GenerationResponse,
+  ClarificationRequest,
+  ClarificationResponse,
+  StylePreset,
   FlutterProject,
   PreviewTextRange,
   CreateAppRequest,
@@ -89,6 +92,18 @@ class APIClient {
   }
 
   // Generation endpoints
+  async getStyles(): Promise<StylePreset[]> {
+    return this.request('/api/generation/styles')
+  }
+
+  async clarify(request: ClarificationRequest, cancel: AbortSignal): Promise<ClarificationResponse> {
+    return this.request('/api/generation/clarify', {
+      method: 'POST',
+      body: JSON.stringify(request),
+      signal: AbortSignal.any([cancel, AbortSignal.timeout(28000)]),
+    })
+  }
+
   async generateCode(request: GenerateRequest): Promise<GenerationResponse> {
     const jobId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, '0')
@@ -142,6 +157,7 @@ class APIClient {
     text_ranges?: PreviewTextRange[] | null
     visual_widgets?: Record<string, VisualWidget> | null
     visual_map_needs_refresh?: boolean
+    live?: boolean
     generated_code?: string | null
     can_retry?: boolean
   }> {

@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:analyzer/dart/ast/ast.dart';
 
-import 'visual_widgets.dart' show Site, Patch, named, reject;
+import 'visual_widgets.dart' show EditError, Site, Patch, named, reject;
 
 typedef ReadValue = String? Function(Expression);
 typedef WriteValue = String Function(String);
@@ -24,7 +24,15 @@ class Property {
 
   List<Patch> change(Object? updated) {
     if (updated is! String) reject('Enter a valid value for $label.');
+    if (updated == value) return [];
     final next = encode(updated);
+    if (value.isNotEmpty) {
+      try {
+        if (next == encode(value)) return [];
+      } on EditError {
+        // Older source can contain values that this editor no longer accepts.
+      }
+    }
     return replace(next);
   }
 

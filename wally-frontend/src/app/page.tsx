@@ -3,11 +3,15 @@
 import { useEffect, useState } from 'react'
 import HeroArt from '@/components/ui/HeroArt'
 import GeneratorModal from '@/components/generator/GeneratorModal'
+import { StyleGallery } from '@/components/generator/StyleGallery'
+import type { StyleSelection } from '@/lib/api/types'
 import { useApps } from '@/lib/api/hooks'
 
 export default function Home() {
   const [generatorOpen, setGeneratorOpen] = useState(false)
   const [appId, setAppId] = useState<string>()
+  const [idea, setIdea] = useState('')
+  const [style, setStyle] = useState<StyleSelection>('auto')
   const apps = useApps(process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001')
 
   useEffect(() => {
@@ -85,20 +89,19 @@ export default function Home() {
             Wally turns your idea into production-ready Flutter code, builds the APK, and hands you a
             downloadable Android app — no coding required.
           </p>
-          <div className="flex flex-wrap items-center gap-4">
-            <button onClick={() => setGeneratorOpen(true)} className="watercolor-btn">
-              Start building
-            </button>
-            <a
-              href="#how"
-              className="inline-flex items-center gap-2 px-6 py-3 rounded-full border-2 border-clay-300 text-clay-700 font-medium hover:bg-clay-50 transition-colors"
-            >
-              See how it works
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 3v10M4 9l4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </a>
-          </div>
+          <form onSubmit={(event) => { event.preventDefault(); setGeneratorOpen(true) }} className="space-y-3">
+            <label className="sr-only" htmlFor="homepage-prompt">Describe your app</label>
+            <textarea id="homepage-prompt" value={idea} onChange={(event) => setIdea(event.target.value)}
+              maxLength={2000} rows={3} placeholder="Describe the app you want to build…"
+              className="block w-full resize-y rounded-2xl border border-[#dfc5ad] bg-[#fffaf4] px-4 py-3 text-sm text-clay-900 placeholder:text-clay-700/70 focus:outline-none focus:ring-2 focus:ring-clay-400" />
+            <StyleGallery value={style} onChange={setStyle} />
+            <div className="flex flex-wrap items-center gap-4">
+              <button type="submit" className="watercolor-btn">Start building</button>
+              <a href="#how" className="text-sm font-medium text-clay-800 underline decoration-[#c09675] underline-offset-4">
+                See how it works
+              </a>
+            </div>
+          </form>
           <ul className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-ink-500">
             <li>✓ No code needed</li>
             <li>✓ Free build credits</li>
@@ -128,7 +131,7 @@ export default function Home() {
         Wally · made with watercolor &amp; code
       </footer>
 
-      <GeneratorModal open={generatorOpen} initialAppId={appId} onAppOpen={selectApp}
+      <GeneratorModal open={generatorOpen} initialAppId={appId} initialPrompt={idea} initialStyle={style} onAppOpen={selectApp}
         onClose={() => { setGeneratorOpen(false); selectApp() }} />
     </main>
   )

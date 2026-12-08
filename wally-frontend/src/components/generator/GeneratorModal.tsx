@@ -7,10 +7,14 @@ import { Select } from '@/components/ui/Select'
 import { Textarea } from '@/components/ui/Textarea'
 import { apiClient } from '@/lib/api/client'
 import { useBuild, useBuildLogs, useCreateApp, useCreateBuild, useGenerateCode } from '@/lib/api/hooks'
-import type { LLMProvider, VisualOperation, VisualWidget, WorkspaceEditRequest } from '@/lib/api/types'
+import type {
+  ClarificationQuestion, LLMProvider, RequirementAnswer, StyleSelection, VisualOperation, VisualWidget, WorkspaceEditRequest,
+} from '@/lib/api/types'
 import { BUILD_STATUS_COLORS, BUILD_STATUS_LABELS, LLM_PROVIDERS } from '@/lib/constants'
 import { FlutterPreview, useFlutterPreview } from './FlutterPreview'
 import { ProjectSourceView, type SourceDraft } from './ProjectSourceView'
+import { ClarificationPanel } from './ClarificationPanel'
+import { StyleGallery } from './StyleGallery'
 
 const USER_ID = process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001'
 const PROMPT_MAX_LENGTH = 2000
@@ -49,18 +53,35 @@ function BuilderIcon({ name, className = 'h-4 w-4' }: { name: keyof typeof iconP
   )
 }
 
-type BuilderProps = { onClose: () => void; initialAppId?: string; onAppOpen?: (id: string) => void }
+type BuilderProps = {
+  onClose: () => void
+  initialAppId?: string
+  onAppOpen?: (id: string) => void
+  initialPrompt?: string
+  initialStyle?: StyleSelection
+}
+
+type PendingPrompt = {
+  request: string
+  styleId: string | null
+  questions: ClarificationQuestion[]
+  credentials: { provider: LLMProvider; api_key: string }
+  target?: { appId: string; id: string }
+}
 
 export default function GeneratorModal({ open, ...props }: BuilderProps & { open: boolean }) {
   return open ? <BuilderWorkspace {...props} /> : null
 }
 
-function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
+function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = '', initialStyle = 'auto' }: BuilderProps) {
   const [appName, setAppName] = useState('')
   const [provider, setProvider] = useState<LLMProvider>('openai')
   const [apiKey, setApiKey] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [prompt, setPrompt] = useState('')
+  const [prompt, setPrompt] = useState(initialAppId ? '' : initialPrompt)
+  const [style, setStyle] = useState<StyleSelection>(initialStyle)
+  const [clarification, setClarification] = useState<PendingPrompt>()
+  const [analyzing, setAnalyzing] = useState(false)
   const [initialMessage, setInitialMessage] = useState<ChatMessage>()
   const [appId, setAppId] = useState(initialAppId)
   const [displayedId, setDisplayedId] = useState<string>()
@@ -82,8 +103,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   const [apk, setApk] = useState<{ id: string; revisionId: string }>()
   const mounted = useRef(false)
   const submitting = useRef(false)
+  const analysisRequest = useRef<{ pending: PendingPrompt; controller: AbortController }>()
   const requestedPreview = useRef<string>()
   const requestedMap = useRef<string>()
+  const requestedLive = useRef<string>()
   const currentRoute = useRef('')
   const initialCredentials = useRef<{provider: LLMProvider; api_key: string}>()
   const conversation = useRef<HTMLDivElement>(null)
@@ -121,10 +144,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   const buildStatus = build.data?.status
   const logs = useBuildLogs(buildStatus === 'FAILED' ? apk?.id ?? null : null)
 
-  const busy = submittingAction || !!active || createBuild.isPending
+  const busy = submittingAction || analyzing || !!active || createBuild.isPending
   const building = !!apk && (!buildStatus ? !build.error : ['PENDING', 'QUEUED', 'BUILDING'].includes(buildStatus))
   const dirtyCode = !!sourceDraft && sourceDraft.text !== sourceDraft.original
-  const canSend = !busy && !dirtyCode && (!appId || !!version)
+  const canSend = !busy && !clarification && !dirtyCode && (!appId || !!version)
   const lastTurn = info?.history.find((entry) => entry.id === lastAction?.id)
   const visualWidgets = currentPreview.data?.visual_widgets
   const mapNeedsRefresh = currentPreview.data?.visual_map_needs_refresh
@@ -135,7 +158,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
 
   useEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false }
+    return () => {
+      mounted.current = false
+      analysisRequest.current?.controller.abort()
+    }
   }, [])
 
   useEffect(() => {
@@ -154,7 +180,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   useEffect(() => {
     const panel = conversation.current
     if (panel) panel.scrollTop = settingsOpen || versionsOpen ? 0 : panel.scrollHeight
-  }, [messages, mobilePanel, settingsOpen, versionsOpen])
+  }, [messages, mobilePanel, settingsOpen, versionsOpen, clarification])
 
   useEffect(() => {
     const input = promptRef.current
@@ -231,21 +257,75 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
       setActionError('Enter an API key to continue.')
       return
     }
-    setPrompt('')
     setSettingsOpen(false)
-
-    if (version) {
-      if (!await queueProjectAction({ action: 'edit', prompt: request, ...credentials })) {
-        setPrompt(request)
+    submitting.current = true
+    setAnalyzing(true)
+    const pending: PendingPrompt = {
+      request, credentials, target: version,
+      styleId: !version && style !== 'auto' ? style : null,
+      questions: [],
+    }
+    const controller = new AbortController()
+    analysisRequest.current = { pending, controller }
+    try {
+      const result = await apiClient.clarify({
+        prompt: request, ...credentials,
+        ...(version ? { app_id: version.appId, base_version_id: version.id } : { style }),
+      }, controller.signal)
+      if (result.available) {
+        pending.styleId = pending.styleId ?? result.style_id
+        pending.questions = result.questions
       }
+    } catch {
+      // The existing generation flow remains available if analysis is offline.
+    }
+    if (!mounted.current || analysisRequest.current?.controller !== controller) return
+    analysisRequest.current = undefined
+    submitting.current = false
+    setAnalyzing(false)
+    if (pending.questions.length) {
+      setClarification(pending)
+      return
+    }
+    await generateFromPrompt(pending, [])
+  }
+
+  function skipAnalysis() {
+    const current = analysisRequest.current
+    if (!current) return
+    analysisRequest.current = undefined
+    current.controller.abort()
+    submitting.current = false
+    setAnalyzing(false)
+    void generateFromPrompt(current.pending, [])
+  }
+
+  function finishClarification(answers: RequirementAnswer[]) {
+    if (!clarification || submitting.current) return
+    const pending = clarification
+    setClarification(undefined)
+    void generateFromPrompt(pending, answers)
+  }
+
+  async function generateFromPrompt(pending: PendingPrompt, answers: RequirementAnswer[]) {
+    const { request, credentials: requestedCredentials, styleId, target } = pending
+    setPrompt('')
+    if (target) {
+      if (!await queueProjectAction({
+        action: 'edit', prompt: request, ...requestedCredentials,
+        clarification_answers: answers, style_id: styleId,
+      }, target.id, target.appId)) setPrompt(request)
       return
     }
 
+    const requirements = { style_id: styleId, answers }
     submitting.current = true
     setSubmitting(true)
     setInitialMessage({ prompt: request, status: 'pending', reply: 'Generating your app…' })
     try {
-      const result = await generate.mutateAsync({ prompt: request, user_id: USER_ID, ...credentials })
+      const result = await generate.mutateAsync({
+        prompt: request, user_id: USER_ID, requirements, ...requestedCredentials,
+      })
       if (!result.success || !result.generated_code) {
         throw new Error(result.errors.join('\n') || 'Wally couldn’t generate this app. Try rephrasing your request.')
       }
@@ -256,9 +336,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
         generated_code: result.generated_code,
         component_name: result.validation?.component_name ?? '',
         user_id: USER_ID,
+        requirements,
       })
       if (!mounted.current) return
-      initialCredentials.current = credentials
+      initialCredentials.current = requestedCredentials
       setAppId(app.id)
       onAppOpen?.(app.id)
       setMobilePanel('Workspace')
@@ -280,10 +361,24 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
   }
 
   useEffect(() => {
+    if (displayedId && displayedId === version?.previewId && currentPreview.data?.status === 'unavailable') {
+      void workspace.refetch()
+    }
+  }, [displayedId, version?.previewId, currentPreview.data?.status])
+
+  useEffect(() => {
+    if (editMode && canEditFrame && canSend && version && info?.live_preview_available &&
+        !info.live_preview_failed && currentPreview.data?.status === 'ready' &&
+        !currentPreview.data.live && requestedLive.current !== version.id) {
+      requestedLive.current = version.id
+      void queueProjectAction({ action: 'live' })
+      return
+    }
     if (editMode && mapNeedsRefresh && !mapError && requestedMap.current !== displayedId) {
       prepareEditorMap()
     }
-  }, [editMode, mapNeedsRefresh, mapError, displayedId, canEditFrame, canSend])
+  }, [editMode, mapNeedsRefresh, mapError, displayedId, canEditFrame, canSend, version?.id,
+    info?.live_preview_available, info?.live_preview_failed, currentPreview.data?.status, currentPreview.data?.live])
 
   function toggleVisualMode() {
     if (editMode) {
@@ -381,6 +476,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
 
           {/* Body */}
           <div className="px-6 py-5 overflow-y-auto">
+            {clarification ? (
+              <ClarificationPanel questions={clarification.questions} onFinish={finishClarification}
+                onCancel={() => setClarification(undefined)} finishLabel="Generate app" />
+            ) : (
             <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }} className="space-y-4 animate-fade-in">
               <div>
                 <label htmlFor="builder-prompt" className="block text-sm font-medium text-clay-900 mb-1.5">
@@ -395,14 +494,16 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                   maxLength={PROMPT_MAX_LENGTH}
                   placeholder="e.g. A grocery planner with a weekly shopping list, a quick-add field, and a pantry screen…"
                   className="w-full rounded-xl border border-earth-300 bg-white/70 px-4 py-3 text-sm text-ink-900 placeholder:text-ink-300 focus:outline-none focus:ring-2 focus:ring-clay-400 focus:border-clay-400 transition-shadow resize-none min-h-[88px]"
+                  disabled={analyzing}
                 />
-                <div className="mt-1 flex items-center justify-between text-[11px] text-ink-400">
-                  <span>Prompt grows as you type, then scrolls past {PROMPT_MAX_HEIGHT}px</span>
+                <div className="mt-1 flex justify-end text-[11px] text-ink-400">
                   <span className="tabular-nums">
                     {prompt.length.toLocaleString()} / {PROMPT_MAX_LENGTH.toLocaleString()}
                   </span>
                 </div>
               </div>
+
+              <StyleGallery value={style} onChange={setStyle} disabled={analyzing} />
 
               <div className="grid sm:grid-cols-2 gap-4">
                 <div>
@@ -410,6 +511,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                   <input
                     id="builder-app-name"
                     maxLength={100}
+                    disabled={analyzing}
                     value={appName}
                     onChange={(e) => setAppName(e.target.value)}
                     placeholder="My Wally App"
@@ -420,6 +522,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                   <label htmlFor="builder-model" className="block text-sm font-medium text-clay-900 mb-1.5">Model</label>
                   <select
                     id="builder-model"
+                    disabled={analyzing}
                     value={provider}
                     onChange={(e) => setProvider(e.target.value as LLMProvider)}
                     className="w-full rounded-xl border border-earth-300 bg-white/70 px-3 py-2.5 text-sm text-ink-900 focus:outline-none focus:ring-2 focus:ring-clay-400 focus:border-clay-400 transition-shadow"
@@ -438,6 +541,7 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                 <input
                   id="builder-api-key"
                   type="password"
+                  disabled={analyzing}
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
                   placeholder="sk-…"
@@ -457,11 +561,18 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
 
               <button
                 type="submit"
+                disabled={analyzing}
                 className="watercolor-btn w-full disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:translate-y-0"
               >
-                Generate code
+                {analyzing ? 'Checking requirements…' : 'Generate code'}
               </button>
+              {analyzing && (
+                <button type="button" onClick={skipAnalysis} className="block w-full text-center text-xs text-clay-800 underline">
+                  Continue without questions
+                </button>
+              )}
             </form>
+            )}
           </div>
         </div>
       </div>
@@ -607,13 +718,26 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
               </ol>
             </div>
 
+            {clarification && (
+              <div className="max-h-[52dvh] shrink-0 overflow-y-auto border-t border-[#edd3bf] px-3 py-2">
+                <ClarificationPanel questions={clarification.questions} onFinish={finishClarification}
+                  onCancel={() => setClarification(undefined)} finishLabel="Apply change" />
+              </div>
+            )}
             <form onSubmit={(event) => { event.preventDefault(); void sendPrompt() }}
               className="shrink-0 border-t border-[#edd9c7] bg-[#fff7ee] p-3 sm:px-4">
+              {analyzing && (
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-clay-800">
+                  <p role="status">Checking requirements…</p>
+                  <button type="button" onClick={skipAnalysis} className="underline">Continue without questions</button>
+                </div>
+              )}
               {dirtyCode && (
                 <p className="mb-2 text-xs text-clay-800">Save or discard your Dart draft to continue.</p>
               )}
               <div className="flex items-end gap-2 rounded-2xl border border-[#dcbfa4] bg-[#fffaf4] p-1.5 focus-within:ring-2 focus-within:ring-clay-200 [&>div]:min-w-0 [&>div]:flex-1">
                 <Textarea ref={composerRef} aria-label={version ? 'Request a change' : 'Describe your app'} value={prompt}
+                  disabled={analyzing || !!clarification}
                   onChange={(event) => setPrompt(event.target.value)} maxLength={PROMPT_MAX_LENGTH} rows={2}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -835,6 +959,12 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen }: BuilderProps) {
                       setFailedPreview(undefined)
                       setPreviewAttempts((attempts) => ({ ...attempts, [failedPreview]: (attempts[failedPreview] ?? 0) + 1 }))
                     }}>Reload updated preview</button>
+                    {preview.data?.live && (
+                      <button type="button" disabled={!canSend} className="ml-3 underline disabled:opacity-45"
+                        onClick={() => void queueProjectAction({ action: 'preview' })}>
+                        Use compiled preview
+                      </button>
+                    )}
                   </div>
                 )}
                 {!displayedId && !version?.previewId && (

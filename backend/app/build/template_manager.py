@@ -5,6 +5,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app.build.style_theme import THEME_PATH, attach_default_theme, render_theme
+from app.generation.styles import StyleId
 from app.validation.validators import normalize_generated_dart
 
 FLUTTER_TEMPLATE_DIR = str(Path(__file__).parent / "templates" / "flutter_template")
@@ -19,6 +21,7 @@ class ProjectConfig(BaseModel):
     component_name: str
     version: str
     build_number: int
+    style_id: StyleId | None = None
     project_files: dict[str, str | None] = Field(default_factory=dict)
 
 
@@ -32,6 +35,11 @@ class TemplateManager:
         shutil.copytree(self.template_dir, output_dir, dirs_exist_ok=True)
         self._inject_pubspec(config, output_dir)
         self._inject_main_dart(config, output_dir)
+        if config.style_id:
+            project = Path(output_dir)
+            main = project / "lib/main.dart"
+            main.write_text(attach_default_theme(main.read_text()))
+            (project / THEME_PATH).write_text(render_theme(config.style_id))
         self._inject_generated_code(config, output_dir)
         self._inject_manifest(config, output_dir)
         self._inject_main_activity(config, output_dir)

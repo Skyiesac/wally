@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -93,9 +94,28 @@ def _run(project: Path, mode: str) -> None:
     packages = sdk / "packages/flutter_tools/.dart_tool/package_config.json"
     if not packages.is_file():
         raise VisualEditError("The Flutter worker is missing its Dart analyzer.")
+    command = _editor_command(sdk, packages)
+    env = os.environ.copy()
+    if command[-1].endswith(".dill"):
+        cache = Path(command[-1]).with_suffix(".analysis")
+        try:
+            cache.mkdir(exist_ok=True)
+            # Analyzer cache entries are disposable and content-addressed.
+            # Clean each compiler version's directory at most once per hour.
+            marker = cache / ".cleanup"
+            now = time.time()
+            if not marker.exists() or now - marker.stat().st_mtime > 3600:
+                marker.touch()
+                for entry in cache.glob("*/*"):
+                    if entry.is_file() and now - entry.stat().st_mtime > 86400:
+                        entry.unlink(missing_ok=True)
+            env["WALLY_ANALYZER_CACHE"] = str(cache)
+        except OSError:
+            env.pop("WALLY_ANALYZER_CACHE", None)
     subprocess.run(
-        [*_editor_command(sdk, packages), mode, str(project), str(sdk)],
+        [*command, mode, str(project), str(sdk)],
         cwd=project, check=True, capture_output=True, text=True, timeout=90,
+        env=env,
     )
 
 

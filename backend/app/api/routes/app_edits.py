@@ -8,12 +8,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.visual_edits import VisualEdit
+from app.build import live_preview
 from app.build.project_source import latest_app_version
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.build.visual_preview import MANIFEST
 from app.config import settings
 from app.database import get_db
 from app.generation.project_editor import editable_path
+from app.generation.requirements import ProjectRequirements, RequirementAnswer
+from app.generation.styles import StyleId
 from app.models.app_models import App, AppEdit, AppVersion
 from app.tasks.build_tasks import PREVIEW_ROOT
 from app.tasks.edit_tasks import WIDGET, edit_app_project, expire_edit, legacy_prompt
@@ -26,19 +29,25 @@ logger = logging.getLogger(__name__)
 class EditRequest(BaseModel):
     id: UUID
     base_version_id: str
-    action: Literal["edit", "preview", "restore", "text", "visual", "code", "undo", "redo", "map"]
+    action: Literal["edit", "preview", "restore", "text", "visual", "code", "undo", "redo", "map", "live"]
     prompt: str = Field(default="", max_length=2000)
     version_id: str | None = None
     source: str | None = Field(default=None, max_length=300_000)
     path: str | None = Field(default=None, max_length=250)
     preview_id: UUID | None = None
     visual: VisualEdit | None = None
+    clarification_answers: list[RequirementAnswer] = Field(default_factory=list, max_length=4)
+    style_id: StyleId | None = None
     provider: Literal["openai", "anthropic", "gemini"] | None = None
     api_key: SecretStr | None = None
 
 
 def _turn(edit: AppEdit) -> dict:
     return {"id": edit.id, "prompt": edit.prompt, "status": edit.status, "reply": edit.message, "action": edit.action}
+
+
+def _live_available() -> bool:
+    return (live_preview.worker_ready(PREVIEW_ROOT) if settings.use_build_worker else settings.BUILD_RUNNER == "local")
 
 
 @router.get("/{app_id}/workspace")
@@ -58,9 +67,7 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
     versions = db.scalars(select(AppVersion).where(AppVersion.app_id == app_id)
                            .order_by(AppVersion.version_number.desc())).all()
     metadata = latest.generation_metadata or {}
-    preview_id = metadata.get("preview_id")
-    if preview_id and not (PREVIEW_ROOT / preview_id / "web/index.html").is_file():
-        preview_id = None
+    preview_id = live_preview.current_preview(PREVIEW_ROOT, app_id, latest.id, metadata.get("preview_id"))
     override = metadata.get("project_files", {})
     source = override.get(WIDGET)
     if WIDGET not in override:
@@ -69,7 +76,8 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
                   if component else None)
     preview_edit = next((edit for edit in reversed(edits) if edit.action == "preview" and edit.base_version_id == latest.id), None)
     map_edit = next((edit for edit in reversed(edits) if edit.action == "map" and edit.base_version_id == latest.id), None)
-    history = [(edit.created_at, _turn(edit)) for edit in edits if edit.action not in {"preview", "map"}]
+    live_edit = next((edit for edit in reversed(edits) if edit.action == "live" and edit.base_version_id == latest.id), None)
+    history = [(edit.created_at, _turn(edit)) for edit in edits if edit.action not in {"preview", "map", "live"}]
     history.extend((version.created_at, {
         "id": version.id, "action": "edit", "prompt": prompt, "status": "success", "reply": "Version saved.",
     }) for version in versions if (prompt := legacy_prompt(version)))
@@ -77,12 +85,15 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
         "id": app.id,
         "name": app.name,
         "original_prompt": app.original_prompt,
+        "requirements": ProjectRequirements.model_validate(metadata.get("requirements", {})).model_dump(mode="json"),
         "version_id": latest.id,
         "source": source or "",
         "preview_id": preview_id,
         "active": next((_turn(edit) for edit in edits if edit.status in {"queued", "working"}), None),
         "preview_failed": preview_edit.message if preview_edit and preview_edit.status == "error" else None,
         "visual_map_failed": map_edit.message if map_edit and map_edit.status == "error" else None,
+        "live_preview_available": _live_available(),
+        "live_preview_failed": live_edit.message if live_edit and live_edit.status == "error" else None,
         "history": [turn for _, turn in sorted(history, key=lambda item: item[0])],
         "can_undo": bool(metadata.get("visual_undo")),
         "can_redo": bool(metadata.get("visual_redo")),
@@ -121,6 +132,11 @@ def submit_edit(
     payload = {}
     if request.action == "edit" and (not prompt or not request.provider or not request.api_key):
         raise HTTPException(status_code=422, detail="Enter a request and an API key to edit this app.")
+    if request.action == "edit":
+        payload = {
+            "clarification_answers": [answer.model_dump() for answer in request.clarification_answers],
+            "style_id": request.style_id,
+        }
     if request.action == "restore":
         version = db.get(AppVersion, request.version_id) if request.version_id else None
         if version is None or version.app_id != app_id:
@@ -145,7 +161,8 @@ def submit_edit(
     metadata = latest.generation_metadata or {}
     if request.action in {"visual", "map"}:
         preview_id = str(request.preview_id)
-        if (preview_id != metadata.get("preview_id") or
+        current = live_preview.current_preview(PREVIEW_ROOT, app_id, latest.id, metadata.get("preview_id"))
+        if (preview_id != current or
                 not (PREVIEW_ROOT / preview_id / "web" / MANIFEST).is_file()):
             raise HTTPException(status_code=409, detail="Open the current visual preview and try again.")
     if request.action == "map":
@@ -168,6 +185,10 @@ def submit_edit(
         prompt = f"{request.action.title()} visual change"
     if request.action == "preview":
         prompt = "Prepare preview"
+    if request.action == "live":
+        if not _live_available():
+            raise HTTPException(status_code=503, detail="The live Flutter worker is unavailable. The compiled preview is ready.")
+        prompt = "Start live Flutter preview"
     edit = AppEdit(id=edit_id, app_id=app_id, base_version_id=latest.id, action=request.action,
                    prompt=prompt, payload=payload, status="queued", message="Waiting for the Flutter worker…")
     db.add(edit)

@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import traceback
@@ -8,9 +9,10 @@ from anthropic import APITimeoutError as AnthropicTimeoutError
 from httpx import RequestError, TimeoutException
 from openai import APIConnectionError as OpenAIConnectionError
 from openai import APITimeoutError as OpenAITimeoutError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.generation.requirements import ProjectRequirements
 from app.llm.prompts import FLUTTER_SYSTEM_PROMPT
 from app.llm.providers import GeminiModelUnavailableError, UnsupportedProviderError, get_provider
 from app.validation.validators import ValidationResult, normalize_generated_dart, validate_dart_code
@@ -24,6 +26,19 @@ class GenerationRequest(BaseModel):
     temperature: float = 0.7
     # Low output budgets frequently truncate complex widgets before build(...).
     max_tokens: int = settings.LLM_MAX_TOKENS
+    requirements: ProjectRequirements = Field(default_factory=ProjectRequirements)
+
+    def generation_prompt(self) -> str:
+        if not (self.requirements.answers or self.requirements.style_id):
+            return self.prompt
+        return (
+            "Use the application request and its clarified requirements below. Explicit user instructions "
+            "take precedence over answers and preset defaults. When a visual preset is present, the app shell "
+            "provides its shared Material theme. Use Theme.of(context) for shared colors, typography and controls "
+            "across all screens. Centralize any additional spacing, decoration and motion tokens. "
+            "Implement explicit custom design choices even when they differ from the preset.\n"
+            + json.dumps({"request": self.prompt, **self.requirements.context()}, ensure_ascii=False)
+        )
 
 
 class GenerationResult(BaseModel):
@@ -49,7 +64,8 @@ class GenerationOrchestrator:
 
     async def generate(self, request: GenerationRequest) -> GenerationResult:
         """Main generation method with refinement loop."""
-        current_prompt = request.prompt
+        base_prompt = request.generation_prompt()
+        current_prompt = base_prompt
         attempts = 0
         errors: list[str] = []
         validation = None
@@ -90,7 +106,7 @@ class GenerationOrchestrator:
                     f"The previous code had validation errors:\n"
                     f"{chr(10).join(validation.errors)}\n\n"
                     f"{truncation_hint}\n"
-                    f"Original request: {request.prompt}\n\n"
+                    f"Original request: {base_prompt}\n\n"
                     f"Generate corrected Flutter code that fixes these issues."
                 )
                 current_prompt = refinement_prompt
@@ -158,7 +174,7 @@ class GenerationOrchestrator:
             temperature=request.temperature,
             max_tokens=request.max_tokens,
         )
-        async for chunk in provider.generate_stream(request.prompt, FLUTTER_SYSTEM_PROMPT):
+        async for chunk in provider.generate_stream(request.generation_prompt(), FLUTTER_SYSTEM_PROMPT):
             yield chunk
 
     @staticmethod

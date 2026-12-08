@@ -1,4 +1,43 @@
 export type LLMProvider = 'openai' | 'anthropic' | 'gemini'
+export type StyleSelection = string | null
+
+export interface StylePreset {
+  id: string
+  name: string
+  description: string
+}
+
+export interface RequirementAnswer {
+  question: string
+  answer: string
+  detail?: string
+}
+
+export interface ProjectRequirements {
+  style_id?: string | null
+  answers?: RequirementAnswer[]
+  followup_answers?: RequirementAnswer[]
+}
+
+export interface ClarificationQuestion {
+  question: string
+  options: { label: string; description: string }[]
+}
+
+export interface ClarificationRequest {
+  prompt: string
+  provider: LLMProvider
+  api_key: string
+  style?: StyleSelection
+  app_id?: string
+  base_version_id?: string
+}
+
+export interface ClarificationResponse {
+  available: boolean
+  questions: ClarificationQuestion[]
+  style_id: string | null
+}
 
 export type BuildStatus =
   | 'PENDING'
@@ -47,6 +86,7 @@ export interface GenerateRequest {
   provider: LLMProvider
   api_key: string
   user_id: string
+  requirements?: ProjectRequirements
 }
 
 export interface CreateAppRequest {
@@ -57,6 +97,7 @@ export interface CreateAppRequest {
   original_generated_code?: string
   component_name: string
   user_id: string
+  requirements?: ProjectRequirements
 }
 
 export interface PreviewTextRange {
@@ -94,7 +135,7 @@ export interface BuildRequest {
 
 export interface WorkspaceTurn {
   id: string
-  action: 'edit' | 'preview' | 'text' | 'restore' | 'visual' | 'code' | 'undo' | 'redo' | 'map'
+  action: 'edit' | 'preview' | 'text' | 'restore' | 'visual' | 'code' | 'undo' | 'redo' | 'map' | 'live'
   prompt: string
   status: 'queued' | 'working' | 'success' | 'error'
   reply: string
@@ -104,12 +145,15 @@ export interface AppWorkspace {
   id: string
   name: string
   original_prompt: string
+  requirements?: ProjectRequirements
   version_id: string
   source: string
   preview_id: string | null
   active: WorkspaceTurn | null
   preview_failed: string | null
   visual_map_failed?: string | null
+  live_preview_available?: boolean
+  live_preview_failed?: string | null
   can_undo: boolean
   can_redo: boolean
   history: WorkspaceTurn[]
@@ -121,6 +165,8 @@ export interface WorkspaceEditRequest {
   base_version_id: string
   action: WorkspaceTurn['action']
   prompt?: string
+  clarification_answers?: RequirementAnswer[]
+  style_id?: string | null
   source?: string
   path?: string
   preview_id?: string

@@ -30,6 +30,13 @@ to request relevant files that were not supplied, or:
 ], "summary": "Brief user-facing description of the change"}
 Prefer small exact replacements over rewriting files. Include distinctive context so each
 replacement matches exactly once. You can apply several replacements in one file in order.
+Use saved project requirements as context. The current request and its answers override older
+preferences and preset defaults. For an explicit preset change, update hard-coded decorative
+styles and theme-aware components across all screens while preserving navigation, state,
+callbacks and business logic. Wally supplies lib/wally_theme.dart with the requested tokens.
+Use WallyTheme.theme() in the app-level MaterialApp, or copy it with explicit user overrides,
+and read shared colors and typography with Theme.of(context). Keep the supplied theme wired
+into the app. If the supplied files already satisfy the requested changes, return no changes.
 Never request commands. If the change is not possible, return no changes and explain what is needed.
 """
 
@@ -146,7 +153,7 @@ def validate_dependencies(before: str, after: str) -> None:
 
 async def propose_edit(
     files: dict[str, str], history: list[dict], request: str, provider_name: str, key: str,
-    diagnostics: str = "",
+    diagnostics: str = "", *, requirements: dict | None = None,
 ) -> tuple[EditPlan, dict[str, str]]:
     provider = get_provider(provider_name, key, temperature=0.1, max_tokens=settings.LLM_MAX_TOKENS)
     terms = {word for word in re.findall(r"[a-z0-9]+", request.lower()) if len(word) >= 4}
@@ -157,6 +164,8 @@ async def propose_edit(
     ranked = sorted((path for path in files if scores[path]), key=lambda path: -scores[path])
     failing_files = re.findall(r"lib/[a-zA-Z0-9_/-]+\.dart", diagnostics)
     entry_points = ["lib/main.dart", "pubspec.yaml"]
+    if requirements and requirements.get("requested_preset"):
+        entry_points.insert(1, "lib/wally_theme.dart")
 
     def select_context(paths: list[str]) -> dict[str, str]:
         context = {}
@@ -183,6 +192,7 @@ async def propose_edit(
         prompt = json.dumps({
             "request": request,
             "recent_conversation": history,
+            "project_requirements": requirements,
             "project_paths": sorted(files),
             "selected_files": context,
             "validation_feedback": diagnostics,

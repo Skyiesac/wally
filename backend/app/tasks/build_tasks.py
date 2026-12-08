@@ -33,6 +33,7 @@ FLUTTER_BUILD_COMMAND = (
     " && flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib"
     " && flutter build apk --release --no-pub"
 )
+FLUTTER_WEB_PREVIEW_COMMAND = "flutter build web --debug --no-pub --no-web-resources-cdn --pwa-strategy=none"
 PREVIEW_ROOT = Path("/tmp/builds/.previews")
 PREVIEW_TIMEOUT = 180
 PREVIEW_TTL = 3600
@@ -216,8 +217,10 @@ def render_preview(
         (preview / "rendering").touch()
         # A final preview uses the package config and lockfile from the APK build.
         # The draft project resolves its own dependencies before compiling.
-        command = "flutter build web --release --no-pub --no-web-resources-cdn --pwa-strategy=none"
         runner = build_runner or settings.BUILD_RUNNER
+        command = FLUTTER_WEB_PREVIEW_COMMAND
+        if runner == "local":
+            command += " --no-wasm-dry-run"
         draft = build_runner is None
         source_path = project / ".wally-source"
         submitted_source = source_path.read_text() if draft else None

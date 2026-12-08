@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from datetime import datetime
+from app.generation.requirements import ProjectRequirements
 
 
 # Request schemas
@@ -9,6 +10,7 @@ class GenerateRequest(BaseModel):
     provider: str = Field(default="openai")
     api_key: str = Field(..., min_length=10)
     user_id: str
+    requirements: ProjectRequirements = Field(default_factory=ProjectRequirements)
 
 
 class CreateAppRequest(BaseModel):
@@ -19,6 +21,7 @@ class CreateAppRequest(BaseModel):
     original_generated_code: str | None = None
     component_name: str
     user_id: str
+    requirements: ProjectRequirements = Field(default_factory=ProjectRequirements)
 
 
 class RefineAppRequest(BaseModel):

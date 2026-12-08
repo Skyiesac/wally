@@ -16,7 +16,8 @@ export function useFlutterPreview(id?: string, refreshingMap = false) {
     queryFn: () => apiClient.getPreview(id!),
     refetchInterval: (query) => {
       const data = query.state.data
-      return data?.status === 'pending' || (refreshingMap && data?.visual_map_needs_refresh) ? 2000 : false
+      if (data?.status === 'pending' || (refreshingMap && data?.visual_map_needs_refresh)) return 2000
+      return data?.live ? 15000 : false
     },
     // Keep the exact source used by the editor even if the server later expires the preview.
     staleTime: (query) => query.state.data?.generated_code ? Infinity : 0,
