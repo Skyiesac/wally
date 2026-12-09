@@ -20,7 +20,7 @@ from app.build.project_assets import asset_pubspec, referenced_assets, validate_
 from app.database import Base, get_db
 from app.generation.project_editor import ProjectEditError, propose_edit
 from app.generation.widget_context import simple_widget_edit, widget_context
-from app.models.app_models import AppEdit, AppVersion, User
+from app.models.app_models import AppEdit, AppVersion, ProjectAccess, User
 from app.tasks import edit_tasks
 
 
@@ -71,10 +71,10 @@ class AssetWorkspaceTest(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.preview_root = Path(directory.name) / "previews"
 
-    def create(self):
+    def create(self, code=CODE):
         response = self.client.post("/api/apps", json={
             "name": "Fixture", "description": "", "user_id": "owner", "prompt": "A Flutter fixture",
-            "component_name": "Fixture", "generated_code": CODE,
+            "component_name": "Fixture", "generated_code": code,
         })
         self.assertEqual(response.status_code, 200, response.text)
         created = response.json()
@@ -197,7 +197,7 @@ class AssetWorkspaceTest(unittest.TestCase):
         self.client.post(path + "/assets", params={"name": "product.png"}, content=PNG, headers=headers).raise_for_status()
         version = self.client.get(path + "/workspace", headers=headers).json()["version_id"]
         payload = {"id": str(uuid4()), "action": "edit", "base_version_id": version, "provider": "openai",
-                   "api_key": "fixture-key", "prompt": "Use @logo.png."}
+                   "api_key": "fixture-key", "prompt": "Can I use @logo.png?"}
         provider = AsyncMock()
         provider.generate_with_images.return_value = json.dumps({"answer": "I can use this logo."})
         with patch.object(edit_tasks, "SessionLocal", self.sessions), patch(
@@ -211,6 +211,82 @@ class AssetWorkspaceTest(unittest.TestCase):
         with self.sessions() as db:
             self.assertEqual(db.get(AppEdit, payload["id"]).status, "success")
             self.assertEqual(len(db.scalars(select(AppVersion)).all()), 1)
+
+    def test_profile_picture_edit_retries_placeholder_and_appends_the_uploaded_asset_to_the_preview(self):
+        previous = "CircleAvatar(backgroundImage: NetworkImage('https://example.invalid/old.png'))"
+        other = "Image.network('https://example.invalid/keep.png')"
+        source = CODE.replace("const Scaffold(body: Text('Coffee'))",
+                              f"Scaffold(body: Column(children: [{previous}, {other}]))")
+        path, headers = self.create(source)
+        asset = self.client.post(path + "/assets", params={"name": "logo.png"}, content=PNG, headers=headers).json()
+        version = self.client.get(path + "/workspace", headers=headers).json()["version_id"]
+        payload = {"id": str(uuid4()), "action": "edit", "base_version_id": version, "provider": "openai",
+                   "api_key": "fixture-key", "prompt": "@logo.png use this as profile picture for me"}
+
+        def plan(after):
+            return json.dumps({"changes": [
+                {"path": "lib/generated_app.dart", "action": "replace", "before": previous, "after": after},
+            ], "summary": "Updated the profile picture."})
+
+        provider = AsyncMock()
+        fake = "CircleAvatar(backgroundImage: NetworkImage('https://example.invalid/random.png'))"
+        actual = f"CircleAvatar(backgroundImage: AssetImage('{asset['path']}'))"
+        provider.generate_with_images.side_effect = [plan(f"{fake} /* '{asset['path']}' */"), plan(actual)]
+
+        def render(project, *_args, **_kwargs):
+            dart = (project / "lib/generated_app.dart").read_text()
+            self.assertIn(actual, dart)
+            self.assertIn(other, dart)
+            self.assertNotIn("random.png", dart)
+            self.assertEqual((project / asset["path"]).read_bytes(), PNG)
+            self.assertIn(asset["path"], (project / "pubspec.yaml").read_text())
+            output = project / "build/web"
+            output.mkdir(parents=True)
+            (output / "index.html").touch()
+
+        with (
+            patch.object(edit_tasks, "SessionLocal", self.sessions),
+            patch.object(edit_tasks, "PREVIEW_ROOT", self.preview_root),
+            patch.object(edit_tasks, "stage_preview", side_effect=lambda id_: (self.preview_root / id_).mkdir(parents=True)),
+            patch.object(edit_tasks, "_validate_and_render", side_effect=render) as build,
+            patch("app.generation.project_editor.get_provider", return_value=provider),
+        ):
+            result = self.client.post(path + "/edits", headers=headers, json=payload)
+            self.assertEqual(result.status_code, 202, result.text)
+
+            latest = self.client.get(path + "/workspace", headers=headers).json()
+            self.assertNotEqual(latest["version_id"], version)
+            feedback = json.loads(provider.generate_with_images.await_args.args[0])["asset_feedback"]
+            self.assertIn("network image", feedback)
+
+            # Even with a live asset reference, adding another remote source to the
+            # avatar must not get through and replace the last working preview.
+            replacement = f"CircleAvatar(backgroundImage: AssetImage('{asset['path']}'), foregroundImage: NetworkImage('https://example.invalid/random.png'))"
+            proposed = {"changes": [{"path": "lib/generated_app.dart", "action": "replace", "before": actual, "after": replacement}]}
+            provider.generate_with_images.side_effect = [json.dumps(proposed), json.dumps({"answer": "Updated the profile picture."})]
+            payload = {**payload, "id": str(uuid4()), "base_version_id": latest["version_id"]}
+            self.client.post(path + "/edits", headers=headers, json=payload).raise_for_status()
+            unchanged = self.client.get(path + "/workspace", headers=headers).json()
+            self.assertEqual(unchanged["version_id"], latest["version_id"])
+            self.assertEqual(unchanged["preview_id"], latest["preview_id"])
+            self.assertEqual(unchanged["history"][-1]["status"], "error")
+            build.assert_called_once()
+
+    def test_asset_mentions_stop_before_ai_when_the_file_or_project_access_is_missing(self):
+        path, headers = self.create()
+        version = self.client.get(path + "/workspace", headers=headers).json()["version_id"]
+        payload = {"id": str(uuid4()), "action": "edit", "base_version_id": version, "provider": "openai",
+                   "api_key": "fixture-key", "prompt": "@logo.png use this as profile picture for me"}
+        missing = self.client.post(path + "/edits", headers=headers, json=payload)
+        self.assertEqual(missing.status_code, 422)
+        self.assertIn("@logo.png", missing.json()["detail"])
+        with self.sessions.begin() as db:
+            db.delete(db.get(ProjectAccess, path.rsplit("/", 1)[1]))
+        legacy = self.client.post(path + "/edits", json=payload)
+        self.assertEqual(legacy.status_code, 403)
+        self.assertIn("access key", legacy.json()["detail"])
+        with self.sessions() as db:
+            self.assertIsNone(db.get(AppEdit, payload["id"]))
 
     def test_reject_invalid_formats_and_active_svg(self):
         self.assertEqual(validate_asset("logo.svg", SVG), ("logo.svg", "svg"))

@@ -313,6 +313,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 metadata.append(asset_context)
             edit_context["assets"] = metadata
             edit_context["images"] = images
+            edit_context["asset_baseline"] = original
         if deterministic:
             stage_preview(edit_id)
             _progress(edit_id, "Applying the change to Dart source…")
@@ -392,10 +393,6 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             )
 
         project_assets, files = _prepare_assets(project, files, available_assets, blobs)
-        if edit_context.get("assets") and action == "edit" and not deterministic and plan.changes:
-            changed_source = {path: text for path, text in files.items() if text != original.get(path)}
-            if not referenced_assets(changed_source, available_assets).keys() & payload["assets"].keys():
-                raise ProjectEditError("The proposed edit didn’t use any of the supplied assets in its changes.")
         _write_changes(project, original, files)
         assets_unchanged = project_assets == base_assets
         can_restart = assets_unchanged and action in live_preview.LIVE_ACTIONS
@@ -433,23 +430,20 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                                        timeout=REPAIR_TIMEOUT, requirements=design_context, **edit_context)
             except TimeoutError as repair_error:
                 raise ProjectEditError(REPAIR_TIMEOUT_MESSAGE) from repair_error
-            except ProjectEditError:
-                raise
+            except ProjectEditError as repair_error:
+                diagnostic = next(iter(output.splitlines()), "")[:300]
+                raise ProjectEditError(f"Flutter rejected the edit. {diagnostic} {repair_error}".strip()) from repair_error
             except Exception as repair_error:
                 detail = GenerationOrchestrator._provider_error_message(provider, repair_error)
                 raise ProjectEditError(f"Flutter repair couldn’t finish. {detail}") from repair_error
-            if not plan.changes:
-                raise ProjectEditError(plan.summary or "Wally couldn’t repair the compilation error.") from error
-            if repaired == files:
-                raise ProjectEditError("Wally couldn’t repair the compilation error.") from error
+            if not plan.changes or repaired == files:
+                raise
             # The browser build may have instrumented the widget. Restore the
             # canonical source before applying a repair or rebuilding either target.
             for name, content in files.items():
                 (project / name).write_text(content)
             shutil.rmtree(project / "build/web", ignore_errors=True)
             project_assets, repaired = _prepare_assets(project, repaired, available_assets, blobs)
-            if payload.get("assets") and not project_assets.keys() & payload["assets"].keys():
-                raise ProjectEditError("The repaired edit didn’t use any of the supplied assets.")
             _write_changes(project, files, repaired)
             files = repaired
             _progress(edit_id, "Checking the repaired Flutter project…")

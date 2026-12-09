@@ -21,7 +21,7 @@ def issue_project_key(db: Session, app_id: str) -> str:
 def require_project_access(db: Session, app_id: str, key: str | None, *, enrolled: bool = False) -> None:
     access = db.get(ProjectAccess, app_id)
     if access is None and enrolled:
-        raise HTTPException(403, "This project needs an access key before it can store assets.")
+        raise HTTPException(403, "This project needs an access key to upload or use assets.")
     if access is not None and not (
         key and len(key) <= 128 and secrets.compare_digest(access.key_hash, hashlib.sha256(key.encode()).hexdigest())
     ):

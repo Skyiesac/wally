@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.project_access import require_project_access
 from app.api.visual_edits import VisualEdit, WidgetId
 from app.build import live_preview
-from app.build.project_assets import describe_asset
+from app.build.project_assets import asset_mention, describe_asset
 from app.build.project_source import latest_app_version
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.build.visual_preview import MANIFEST
@@ -28,6 +28,10 @@ from app.validation.validators import validate_dart_code
 
 router = APIRouter(prefix="/api/apps", tags=["app edits"])
 logger = logging.getLogger(__name__)
+FILE_MENTION = re.compile(
+    r'(?<![\w@])@(?:"[^"\n]+"|“[^”\n]+”|[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|svg|ttf|otf)\b)',
+    re.IGNORECASE,
+)
 
 
 class WidgetSelection(BaseModel):
@@ -180,7 +184,9 @@ def submit_edit(
     selected_ids = {str(asset) for asset in request.asset_ids}
     if request.visual and request.visual.operation == "asset":
         selected_ids.add(str(request.visual.asset_id))
-    if selected_ids or (request.action == "edit" and "@" in prompt and db.get(ProjectAccess, app_id)):
+    if selected_ids or (request.action == "edit" and (
+        FILE_MENTION.search(prompt) or ("@" in prompt and db.get(ProjectAccess, app_id))
+    )):
         require_project_access(db, app_id, x_wally_project_key, enrolled=True)
         pinned = metadata.get("assets", {})
         rows = db.scalars(select(ProjectAsset).where(ProjectAsset.app_id == app_id)).all()
@@ -197,8 +203,8 @@ def submit_edit(
         if request.action == "edit":
             for asset in assets.values():
                 unresolved = asset_mention(asset["name"]).sub("", unresolved)
-            if re.search(r'(?<![\w@])@(?:"[^"\n]+"|[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|svg|ttf|otf)\b)', unresolved, re.I):
-                raise HTTPException(422, "An @mention doesn’t match a current project asset.")
+            if missing := FILE_MENTION.search(unresolved):
+                raise HTTPException(422, f"{missing.group()} isn’t in this project’s Assets library.")
         if selected_ids - assets.keys():
             raise HTTPException(422, "An attached asset is no longer available in this project.")
         if len(assets) > 8:
@@ -237,12 +243,6 @@ def submit_edit(
                    prompt=prompt, payload=payload, status="queued", message="Waiting for the Flutter worker…")
     key = request.api_key.get_secret_value() if request.api_key else None
     return enqueue_edit(db, edit, background_tasks, request.provider, key)
-
-
-def asset_mention(name: str) -> re.Pattern:
-    literal = re.escape(name)
-    return re.compile(r'(?<![\w@])@(?:["“]' + literal + r'["”]|' + literal
-                      + r'(?![\w-]|\.[\w]))', re.IGNORECASE)
 
 
 def mentions_asset(prompt: str, name: str) -> bool:

@@ -29,6 +29,42 @@ IMAGE_CONSTRUCTOR = re.compile(
     r"""\s*\(\s*r?['"](assets/wally/[^'"\r\n]+)['"]""",
 )
 
+# Match strings first so a URL or comment marker in a Dart string stays intact.
+DART_TRIVIA = re.compile(
+    r"""(?P<string>r?(?:"{3}.*?"{3}|'{3}.*?'{3}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))"""
+    r"""|(?P<comment>//[^\r\n]*|/\*)""",
+    re.DOTALL,
+)
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
+
+
+def dart_without_comments(source: str) -> str:
+    parts = []
+    start = 0
+    while match := DART_TRIVIA.search(source, start):
+        parts.append(source[start:match.start()])
+        start = match.end()
+        if match.lastgroup == "string":
+            parts.append(match.group())
+            continue
+        parts.append(" ")
+        if match.group() == "/*":
+            depth = 1
+            for marker in BLOCK_COMMENT.finditer(source, start):
+                depth += 1 if marker.group() == "/*" else -1
+                if depth == 0:
+                    start = marker.end()
+                    break
+            else:
+                start = len(source)
+    parts.append(source[start:])
+    return "".join(parts)
+
+def asset_mention(name: str) -> re.Pattern:
+    literal = re.escape(name)
+    return re.compile(r'(?<![\w@])@(?:["“]' + literal + r'["”]|' + literal
+                      + r'(?![\w-]|\.[\w]))', re.IGNORECASE)
+
 
 def asset_filename(name: str) -> tuple[str, str]:
     if len(name) > 120 or not FILENAME.fullmatch(name) or ".." in name:
@@ -194,7 +230,7 @@ def write_assets(project: Path, assets: dict, blobs: dict[str, bytes]) -> None:
 
 
 def referenced_assets(files: dict[str, str], available: dict) -> dict:
-    dart = [source for name, source in files.items() if name.endswith(".dart")]
+    dart = [dart_without_comments(source) for name, source in files.items() if name.endswith(".dart")]
     references = {match for source in dart for match in ASSET_REFERENCE.findall(source)}
     known = {reference: asset for asset in available.values() for reference in (asset["path"], asset["family"]) if reference}
     if references - known.keys():

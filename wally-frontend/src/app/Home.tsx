@@ -82,7 +82,7 @@ export default function Home({ initialAppId, startNew }: { initialAppId?: string
           </h1>
           <p className="text-lg text-ink-600 font-serif leading-relaxed max-w-md">
             Wally turns your idea into production-ready Flutter code, builds the APK, and hands you a
-            downloadable Android app — no coding required.
+            downloadable Android app... no coding required.
           </p>
           <form onSubmit={(event) => { event.preventDefault(); setWorkspace(true) }} className="space-y-3">
             <label className="sr-only" htmlFor="homepage-prompt">Describe your app</label>

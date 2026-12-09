@@ -1,11 +1,13 @@
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
+from app.build.project_assets import IMAGE_CONSTRUCTOR, asset_mention, dart_without_comments
 from app.build.visual_preview import PROBE
 from app.generation.widget_context import changed_ranges
 from app.llm.base import ImageInput
@@ -38,7 +40,8 @@ to request relevant files that were not supplied, or:
   {"path": "lib/screens/new_screen.dart", "action": "create", "after": "complete Dart file"},
   {"path": "lib/unused.dart", "action": "delete"}
 ], "summary": "Brief user-facing description of the change"}
-Prefer small exact replacements over rewriting files. Include distinctive context so each
+Prefer small exact replacements over rewriting files. Reuse existing declarations, imports
+and theme constants. Include distinctive context so each
 replacement matches exactly once. You can apply several replacements in one file in order.
 Use saved project requirements as context. The current request and its answers override older
 preferences and preset defaults. For an explicit request to apply a named preset, return its ID in
@@ -50,10 +53,16 @@ For such a preset, wire WallyTheme.theme() into the app-level MaterialApp with a
 overrides. Keep any existing shared theme wired into the app. If the supplied files already
 satisfy the requested changes, return no changes.
 When validation feedback is supplied, repair the proposed Dart changes and do not return an answer or change the preset.
+Files in selected_files and source_excerpts are already available. Copy exact source from
+either field. A source excerpt is part of a file, so keep all source outside it intact.
+When read_feedback asks for a final plan, return edits or explain the blocker without requesting more files.
 Never request commands. If the change is not possible, return no changes and explain what is needed.
 """
 
 DART_PATH = re.compile(r"lib/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.dart")
+DIAGNOSTIC_LOCATION = re.compile(r"(lib/[a-zA-Z0-9_/-]+\.dart)(?::(\d+))?")
+CONTEXT_LIMIT = 60_000
+EXCERPT_LIMIT = 16_000
 HOSTED_VERSION = re.compile(r"(?:any|[~^<>=0-9][0-9A-Za-z.+^<>=|~ -]*)")
 
 
@@ -173,10 +182,30 @@ def validate_dependencies(before: str, after: str) -> None:
             raise ProjectEditError("Use hosted Dart package versions for new dependencies.")
 
 
+
+def source_excerpts(source: str, limit: int, line: int | None) -> list[dict]:
+    if line is None:
+        return [{"start_line": 1, "source": source[:limit]}]
+    lines = source.splitlines(keepends=True)
+    offset = sum(map(len, lines[:line - 1]))
+    # Keep the header for imports and common declarations when the error is far
+    # from the start. The remaining context follows the exact diagnostic line.
+    header = min(2_000, limit // 4) if offset > limit // 2 else 0
+    start = max(header, offset - (limit - header) // 3)
+    if start > header:
+        newline = source.rfind("\n", header, start)
+        if newline >= max(header, start - 200):
+            start = newline + 1
+    result = [{"start_line": 1, "source": source[:header]}] if header else []
+    result.append({"start_line": source.count("\n", 0, start) + 1, "source": source[start:start + limit - header]})
+    return result
+
+
 async def propose_edit(
     files: dict[str, str], history: list[dict], request: str, provider_name: str, key: str,
     diagnostics: str = "", *, requirements: dict | None = None,
     selection: dict | None = None, assets: list[dict] | None = None, images: list[ImageInput] | None = None,
+    asset_baseline: dict[str, str] | None = None,
 ) -> tuple[EditPlan, dict[str, str]]:
     provider = get_provider(provider_name, key, temperature=0.1, max_tokens=settings.LLM_MAX_TOKENS)
     terms = {word for word in re.findall(r"[a-z0-9]+", request.lower()) if len(word) >= 4}
@@ -185,24 +214,40 @@ async def propose_edit(
         for path, text in files.items()
     }
     ranked = sorted((path for path in files if scores[path]), key=lambda path: -scores[path])
-    failing_files = re.findall(r"lib/[a-zA-Z0-9_/-]+\.dart", diagnostics)
+    focus_lines = {}
+    for path, line in DIAGNOSTIC_LOCATION.findall(diagnostics):
+        if path not in focus_lines or (line and focus_lines[path] is None):
+            focus_lines[path] = int(line) if line else None
     entry_points = ["lib/main.dart", "pubspec.yaml"]
     if requirements and requirements.get("requested_preset"):
         entry_points.insert(1, "lib/wally_theme.dart")
 
-    def select_context(paths: list[str]) -> dict[str, str]:
-        context = {}
-        remaining = 60_000
-        for path in dict.fromkeys(paths):
-            if path in files and len(files[path]) <= remaining:
-                context[path] = files[path]
-                remaining -= len(files[path])
-        return context
-
     selected_path = [selection["path"]] if selection else []
-    if selection and selection.get("use_site"):
-        selected_path.insert(0, selection["use_site"]["path"])
-    context = select_context([*selected_path, *entry_points, *failing_files, *ranked[:3], "lib/generated_app.dart"])
+    if selection:
+        focus_lines.setdefault(selection["path"], selection.get("line"))
+        if call_site := selection.get("use_site"):
+            selected_path.insert(0, call_site["path"])
+            focus_lines.setdefault(call_site["path"], call_site.get("line"))
+
+    def select_context(paths: list[str], requested: tuple[str, ...] | list[str] = ()) -> tuple[dict, dict]:
+        full, excerpts = {}, {}
+        remaining = CONTEXT_LIMIT
+        for path in dict.fromkeys(paths):
+            if path not in files:
+                continue
+            source = files[path]
+            if len(source) <= remaining:
+                full[path] = source
+                remaining -= len(source)
+            elif remaining >= 1_000 and (
+                path in focus_lines or path in requested or len(source) > CONTEXT_LIMIT
+            ):
+                sections = source_excerpts(source, min(EXCERPT_LIMIT, remaining), focus_lines.get(path))
+                excerpts[path] = sections
+                remaining -= sum(len(section["source"]) for section in sections)
+        return full, excerpts
+
+    context, excerpts = select_context([*selected_path, *focus_lines, *entry_points, *ranked[:3], "lib/generated_app.dart"])
     system = SYSTEM_PROMPT
     if selection:
         system += """
@@ -218,15 +263,20 @@ scope, update the component implementation only as needed to affect all instance
     if assets:
         system += """
 Use the provided asset metadata as the authoritative list for attachments and @mentions.
-Use Image.asset(path) or AssetImage(path) for raster images and SvgPicture.asset(path)
-with the flutter_svg import for SVGs. Use the exact family for fonts. Wally registers
-these files, font families and flutter_svg in pubspec.yaml. Do not invent asset paths,
-substitute network images or placeholders, or add unrelated files for supplied assets.
+Use the exact project path in the widget that displays the requested image.
+For a raster profile picture, replace the existing CircleAvatar image with
+foregroundImage: AssetImage(path) or backgroundImage: AssetImage(path), and remove
+any existing foreground image that would cover it. For other raster widgets use
+Image.asset(path) or AssetImage(path). Display SVGs with SvgPicture.asset(path)
+and the flutter_svg import. Use the exact family in the text style for fonts.
+Wally registers these assets in pubspec.yaml. Do not add network images, placeholders,
+or unrelated references to satisfy an asset request. Report success only with Dart changes.
 """
-    seen_files = set(context)
     reads_remaining = 2
+    read_feedback = None
     rejected: PatchMatchError | None = None
-    for _ in range(4):
+    asset_feedback = None
+    for _ in range(5):
         patch_feedback = None if rejected is None else {
             **rejected.feedback,
             "instruction": (
@@ -241,8 +291,11 @@ substitute network images or placeholders, or add unrelated files for supplied a
             "project_requirements": requirements,
             "project_paths": sorted(files),
             "selected_files": context,
+            **({"source_excerpts": excerpts} if excerpts else {}),
+            **({"read_feedback": read_feedback} if read_feedback else {}),
             "validation_feedback": diagnostics,
             "patch_feedback": patch_feedback,
+            **({"asset_feedback": asset_feedback} if asset_feedback else {}),
             **({"widget_selection": selection} if selection else {}),
             **({"referenced_assets": assets} if assets else {}),
         }, ensure_ascii=False)
@@ -260,16 +313,26 @@ substitute network images or placeholders, or add unrelated files for supplied a
         if selection and plan.style_id:
             raise ProjectEditError("A selected-widget edit cannot apply a project-wide style.")
         if plan.read:
-            if not reads_remaining:
+            available = context.keys() | excerpts.keys()
+            requested = [path for path in dict.fromkeys(plan.read) if path in files and path not in available]
+            if reads_remaining and requested:
+                focused = [rejected.path] if rejected else []
+                next_context, next_excerpts = select_context(
+                    [*selected_path, *focused, *focus_lines, *requested, *entry_points, *context, *excerpts],
+                    requested,
+                )
+                if (next_context.keys() | next_excerpts.keys()).intersection(requested):
+                    reads_remaining -= 1
+                    context, excerpts = next_context, next_excerpts
+                    read_feedback = None
+                    continue
+            if read_feedback:
                 break
-            requested = [path for path in plan.read if path in files and path not in seen_files]
-            focused = [rejected.path] if rejected else []
-            next_context = select_context([*selected_path, *focused, *requested, *entry_points, *context])
-            if not any(path in next_context for path in requested):
-                break
-            reads_remaining -= 1
-            context = next_context
-            seen_files.update(context)
+            read_feedback = {
+                "already_supplied": [path for path in plan.read if path in available],
+                "unavailable": [path for path in plan.read if path not in available],
+                "instruction": "Return a final plan using the supplied files. Do not request these files again.",
+            }
             continue
         if rejected is not None and not plan.changes and (not plan.answer or diagnostics):
             raise rejected
@@ -277,18 +340,73 @@ substitute network images or placeholders, or add unrelated files for supplied a
             updated = apply_changes(files, plan.changes, normalize=not selection) if plan.changes else files
             if selection and plan.changes:
                 enforce_selection(files, updated, plan, selection, repair=bool(diagnostics))
+            if assets:
+                try:
+                    if plan.changes:
+                        baseline = asset_baseline if asset_baseline is not None else files
+                        validate_asset_edit(baseline, updated, assets, request)
+                    elif asset_change_request(request) and not (plan.answer and plan.answer.endswith("?")):
+                        raise ProjectEditError("The requested asset change needs a Dart edit or a clarifying question.")
+                except ProjectEditError as error:
+                    if asset_feedback:
+                        raise
+                    asset_feedback = str(error)
+                    continue
             return plan, updated
         except PatchMatchError as error:
             if rejected is not None:
                 raise
             rejected = error
-            context = select_context([error.path, *context])
-            seen_files.update(context)
+            context, excerpts = select_context([error.path, *context, *excerpts], [error.path])
+    if asset_feedback:
+        raise ProjectEditError(asset_feedback)
     if rejected is not None:
         raise rejected
-    raise ProjectEditError("Wally could not identify a focused set of files for this change.")
+    raise ProjectEditError("Wally’s edit planner kept requesting files without returning a Dart change.")
 
 
+
+FONT_USE = re.compile(r"""\bfontFamily\s*:\s*r?['"](WallyFont_[A-Za-z0-9_]+)['"]""")
+REMOTE_IMAGE = re.compile(
+    r"""\b((?:Image|SvgPicture)\s*\.\s*network|FadeInImage\s*\.\s*assetNetwork|"""
+    r"""NetworkImage|CachedNetworkImage(?:Provider)?)\s*\(\s*"""
+    r"""(?:(?:imageUrl|image)\s*:\s*)?(r?['"][^'"\r\n]*['"]|[\w.]+)?"""
+)
+
+
+def asset_change_request(request: str) -> bool:
+    # A filename can lead the request, as in "@logo.png use this as my profile picture".
+    leading_mentions = r"""^(?:\s*@(?:"[^"]+"|“[^”]+”|[\w.-]+)\s*[:,]?\s*)+"""
+    instruction = re.sub(leading_mentions, "", request)
+    return bool(re.match(r"\s*(?:please\s+)?(?:use|replace|set|change|apply|add|put|make)\b", instruction, re.I))
+
+
+def asset_usages(source: str) -> Counter[str]:
+    uses = Counter(reference for _, reference in IMAGE_CONSTRUCTOR.findall(source))
+    uses.update(FONT_USE.findall(source))
+    return uses
+
+
+def validate_asset_edit(before: dict[str, str], after: dict[str, str], assets: list[dict], request: str) -> None:
+    added_references = set()
+    added_remote_images = False
+    for path, source in after.items():
+        previous = before.get(path, "")
+        if not path.endswith(".dart") or source == previous:
+            continue
+        old_code, new_code = dart_without_comments(previous), dart_without_comments(source)
+        added_references.update(asset_usages(new_code) - asset_usages(old_code))
+        added_remote_images |= bool(Counter(REMOTE_IMAGE.findall(new_code)) - Counter(REMOTE_IMAGE.findall(old_code)))
+    if added_remote_images and any(not asset["family"] for asset in assets):
+        raise ProjectEditError("The proposed edit added a network image. Use the uploaded image in the requested widget.")
+    mentioned = [asset for asset in assets if asset_mention(asset["name"]).search(request)]
+    missing = [asset["name"] for asset in mentioned if (asset["family"] or asset["path"]) not in added_references]
+    if missing:
+        raise ProjectEditError(
+            f"The proposed Dart edit didn’t apply {', '.join(missing)}. Use the uploaded asset in the requested widget."
+        )
+    if not any((asset["family"] or asset["path"]) in added_references for asset in assets):
+        raise ProjectEditError("The proposed Dart edit didn’t apply an attachment. Use the uploaded asset in the requested widget.")
 
 def enforce_selection(before: dict, after: dict, plan: EditPlan, selection: dict, *, repair: bool) -> None:
     target = selection["use_site"] if selection.get("scope") == "instance" and selection.get("shared") else selection

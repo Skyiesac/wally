@@ -65,6 +65,47 @@ class ProjectEditRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no exact match", retry["patch_feedback"]["reason"])
         self.assertTrue(revised[path].startswith("final label = 'New';"))
 
+    async def test_repair_includes_diagnostic_lines_from_large_files_and_retries_redundant_reads(self):
+        path = "lib/generated_app.dart"
+        duplicate = "// generated duplicate\nconst bgCream = 1;\n"
+        header = "const bgCream = 1;\n"
+        preceding = header + "// app body\n" * 7_000
+        source = preceding + duplicate + "void keepApp() {}\n"
+        files = {"lib/main.dart": "void main() {}", path: source}
+        error_line = preceding.count("\n") + 2
+        diagnostic = f"error • The name 'bgCream' is already defined • {path}:{error_line}:7 • duplicate_definition"
+        provider = AsyncMock()
+        provider.generate.side_effect = [
+            json.dumps({"read": [path, "lib/main.dart"]}),
+            plan(replacement(path, duplicate, "")),
+        ]
+
+        _, revised = await self.propose(files, provider, diagnostic)
+
+        first, retry = [json.loads(call.args[0]) for call in provider.generate.await_args_list]
+        self.assertNotIn(path, first["selected_files"])
+        excerpts = first["source_excerpts"][path]
+        self.assertEqual(excerpts[0]["start_line"], 1)
+        self.assertIn(header, excerpts[0]["source"])
+        self.assertIn(duplicate, excerpts[-1]["source"])
+        self.assertLessEqual(excerpts[-1]["start_line"], error_line)
+        self.assertLessEqual(sum(len(excerpt["source"]) for excerpt in excerpts), 16_000)
+        self.assertEqual(retry["read_feedback"]["already_supplied"], [path, "lib/main.dart"])
+        self.assertEqual(retry["validation_feedback"], diagnostic)
+        self.assertEqual(revised[path], preceding + "void keepApp() {}\n")
+
+    async def test_retries_when_an_edit_requests_a_nonexistent_file(self):
+        files = {"lib/main.dart": "void main() {}"}
+        provider = AsyncMock()
+        provider.generate.side_effect = [
+            json.dumps({"read": ["lib/entry.dart"]}),
+            plan(replacement("lib/main.dart", "void main() {}", "void main() { print('Updated'); }")),
+        ]
+        _, revised = await self.propose(files, provider)
+        self.assertIn("Updated", revised["lib/main.dart"])
+        feedback = json.loads(provider.generate.await_args.args[0])["read_feedback"]
+        self.assertEqual(feedback["unavailable"], ["lib/entry.dart"])
+
     async def test_a_second_mismatch_stops_without_guessing_at_overlapping_matches(self):
         path = "lib/generated_app.dart"
         files = {path: "final label = 'aaaa';"}
