@@ -1,14 +1,17 @@
 import logging
+import re
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.visual_edits import VisualEdit
+from app.api.project_access import require_project_access
+from app.api.visual_edits import VisualEdit, WidgetId
 from app.build import live_preview
+from app.build.project_assets import describe_asset
 from app.build.project_source import latest_app_version
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
 from app.build.visual_preview import MANIFEST
@@ -17,13 +20,21 @@ from app.database import get_db
 from app.generation.project_editor import editable_path
 from app.generation.requirements import ProjectRequirements, RequirementAnswer
 from app.generation.styles import StyleId
-from app.models.app_models import App, AppEdit, AppVersion
+from app.generation.widget_context import simple_widget_edit
+from app.models.app_models import App, AppEdit, AppVersion, ProjectAccess, ProjectAsset
 from app.tasks.build_tasks import PREVIEW_ROOT
 from app.tasks.edit_tasks import WIDGET, edit_app_project, expire_edit, legacy_prompt
 from app.validation.validators import validate_dart_code
 
 router = APIRouter(prefix="/api/apps", tags=["app edits"])
 logger = logging.getLogger(__name__)
+
+
+class WidgetSelection(BaseModel):
+    widget: WidgetId
+    scope: Literal["instance", "shared"] | None = None
+    repeated: bool = False
+    use_site: WidgetId | None = None
 
 
 class EditRequest(BaseModel):
@@ -36,6 +47,8 @@ class EditRequest(BaseModel):
     path: str | None = Field(default=None, max_length=250)
     preview_id: UUID | None = None
     visual: VisualEdit | None = None
+    selection: WidgetSelection | None = None
+    asset_ids: list[UUID] = Field(default_factory=list, max_length=8)
     clarification_answers: list[RequirementAnswer] = Field(default_factory=list, max_length=4)
     style_id: StyleId | None = None
     provider: Literal["openai", "anthropic", "gemini"] | None = None
@@ -51,7 +64,8 @@ def _live_available() -> bool:
 
 
 @router.get("/{app_id}/workspace")
-def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
+def get_workspace(app_id: str, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(None)) -> dict:
+    require_project_access(db, app_id, x_wally_project_key)
     app = db.scalar(select(App).where(App.id == app_id).with_for_update())
     latest = latest_app_version(db, app_id)
     if app is None or latest is None:
@@ -106,10 +120,12 @@ def get_workspace(app_id: str, db: Session = Depends(get_db)) -> dict:
 @router.post("/{app_id}/edits", status_code=202)
 def submit_edit(
     app_id: str, request: EditRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+    x_wally_project_key: str | None = Header(None),
 ) -> dict:
     app = db.scalar(select(App).where(App.id == app_id).with_for_update())
     if app is None:
         raise HTTPException(status_code=404, detail="App workspace not found.")
+    require_project_access(db, app_id, x_wally_project_key)
     edit_id = str(request.id)
     previous = db.get(AppEdit, edit_id)
     if previous is not None:
@@ -120,18 +136,10 @@ def submit_edit(
     if latest is None or latest.id != request.base_version_id:
         raise HTTPException(status_code=409, detail="This app has a newer version. Review it and try again.")
 
-    active = db.scalars(select(AppEdit).where(
-        AppEdit.app_id == app_id, AppEdit.status.in_(("queued", "working")),
-    ).with_for_update()).all()
-    for edit in active:
-        expire_edit(edit)
-        if edit.status in {"queued", "working"}:
-            raise HTTPException(status_code=409, detail="Another change is already in progress for this app.")
+    ensure_idle(db, app_id)
 
     prompt = request.prompt.strip()
     payload = {}
-    if request.action == "edit" and (not prompt or not request.provider or not request.api_key):
-        raise HTTPException(status_code=422, detail="Enter a request and an API key to edit this app.")
     if request.action == "edit":
         payload = {
             "clarification_answers": [answer.model_dump() for answer in request.clarification_answers],
@@ -159,22 +167,58 @@ def submit_edit(
         payload = {"path": request.path, "source": request.source}
         prompt = f"Edit {request.path}"
     metadata = latest.generation_metadata or {}
-    if request.action in {"visual", "map"}:
+    if request.action in {"visual", "map"} or request.selection:
         preview_id = str(request.preview_id)
         current = live_preview.current_preview(PREVIEW_ROOT, app_id, latest.id, metadata.get("preview_id"))
         if (preview_id != current or
                 not (PREVIEW_ROOT / preview_id / "web" / MANIFEST).is_file()):
             raise HTTPException(status_code=409, detail="Open the current visual preview and try again.")
+    if request.selection:
+        if request.action != "edit":
+            raise HTTPException(422, "Widget context can only be attached to an AI edit.")
+        payload.update(selection=request.selection.model_dump(), preview_id=preview_id)
+    selected_ids = {str(asset) for asset in request.asset_ids}
+    if request.visual and request.visual.operation == "asset":
+        selected_ids.add(str(request.visual.asset_id))
+    if selected_ids or (request.action == "edit" and "@" in prompt and db.get(ProjectAccess, app_id)):
+        require_project_access(db, app_id, x_wally_project_key, enrolled=True)
+        pinned = metadata.get("assets", {})
+        rows = db.scalars(select(ProjectAsset).where(ProjectAsset.app_id == app_id)).all()
+        assets = {}
+        for row in rows:
+            if row.deleted and row.id not in pinned:
+                continue
+            asset = describe_asset(row)
+            if row.id in pinned:
+                asset["blob_id"] = pinned[row.id]["blob_id"]
+            if row.id in selected_ids or (request.action == "edit" and mentions_asset(prompt, row.name)):
+                assets[row.id] = asset
+        unresolved = prompt
+        if request.action == "edit":
+            for asset in assets.values():
+                unresolved = asset_mention(asset["name"]).sub("", unresolved)
+            if re.search(r'(?<![\w@])@(?:"[^"\n]+"|[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp|svg|ttf|otf)\b)', unresolved, re.I):
+                raise HTTPException(422, "An @mention doesn’t match a current project asset.")
+        if selected_ids - assets.keys():
+            raise HTTPException(422, "An attached asset is no longer available in this project.")
+        if len(assets) > 8:
+            raise HTTPException(422, "Attach up to eight assets at a time.")
+        if assets:
+            payload["assets"] = assets
+    if request.action == "edit":
+        simple = request.selection and simple_widget_edit(prompt, request.selection.widget, payload.get("assets", {}))
+        if not prompt or (not simple and (not request.provider or not request.api_key)):
+            raise HTTPException(422, "Enter a request and an API key to edit this app.")
     if request.action == "map":
         payload = {"preview_id": preview_id}
         prompt = "Refresh widget editing data"
     if request.action == "visual":
         if not request.visual:
             raise HTTPException(status_code=422, detail="Choose a visual edit to apply.")
-        payload = {"preview_id": preview_id, "operation": request.visual.model_dump()}
+        payload.update(preview_id=preview_id, operation=request.visual.model_dump(mode="json"))
         prompt = {
             "property": "Edit widget property", "resize": "Resize widget", "insert": "Insert widget",
-            "move": "Move widget", "duplicate": "Duplicate widget", "delete": "Delete widget",
+            "asset": "Apply asset to widget", "move": "Move widget", "duplicate": "Duplicate widget", "delete": "Delete widget",
         }[request.visual.operation]
     if request.action in {"undo", "redo"}:
         stack = metadata.get(f"visual_{request.action}", [])
@@ -191,9 +235,35 @@ def submit_edit(
         prompt = "Start live Flutter preview"
     edit = AppEdit(id=edit_id, app_id=app_id, base_version_id=latest.id, action=request.action,
                    prompt=prompt, payload=payload, status="queued", message="Waiting for the Flutter worker…")
+    key = request.api_key.get_secret_value() if request.api_key else None
+    return enqueue_edit(db, edit, background_tasks, request.provider, key)
+
+
+def asset_mention(name: str) -> re.Pattern:
+    literal = re.escape(name)
+    return re.compile(r'(?<![\w@])@(?:["“]' + literal + r'["”]|' + literal
+                      + r'(?![\w-]|\.[\w]))', re.IGNORECASE)
+
+
+def mentions_asset(prompt: str, name: str) -> bool:
+    return bool(asset_mention(name).search(prompt))
+
+
+def ensure_idle(db: Session, app_id: str) -> None:
+    active = db.scalars(select(AppEdit).where(
+        AppEdit.app_id == app_id, AppEdit.status.in_(("queued", "working")),
+    ).with_for_update()).all()
+    for edit in active:
+        expire_edit(edit)
+        if edit.status in {"queued", "working"}:
+            raise HTTPException(status_code=409, detail="Another change is already in progress for this app.")
+
+
+def enqueue_edit(db: Session, edit: AppEdit, background_tasks: BackgroundTasks,
+                 provider: str | None = None, key: str | None = None) -> dict:
+    edit_id = edit.id
     db.add(edit)
     db.commit()
-    provider, key = request.provider, request.api_key.get_secret_value() if request.api_key else None
     try:
         if settings.use_build_worker:
             edit_app_project.apply_async(args=(edit_id, provider, key), argsrepr="<redacted>", retry=False)

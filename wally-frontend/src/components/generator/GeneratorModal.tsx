@@ -5,16 +5,17 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Input } from '@/components/ui/Input'
 import { Select } from '@/components/ui/Select'
 import { Textarea } from '@/components/ui/Textarea'
-import { apiClient } from '@/lib/api/client'
+import { APIError, apiClient } from '@/lib/api/client'
 import { useBuild, useBuildLogs, useCreateApp, useCreateBuild, useGenerateCode } from '@/lib/api/hooks'
 import type {
-  ClarificationQuestion, LLMProvider, RequirementAnswer, StyleSelection, VisualOperation, VisualWidget, WorkspaceEditRequest,
+  ClarificationQuestion, LLMProvider, ProjectAsset, RequirementAnswer, StyleSelection, VisualOperation, VisualWidget, WorkspaceEditRequest,
 } from '@/lib/api/types'
 import { BUILD_STATUS_COLORS, BUILD_STATUS_LABELS, LLM_PROVIDERS } from '@/lib/constants'
 import { FlutterPreview, useFlutterPreview } from './FlutterPreview'
 import { ProjectSourceView, type SourceDraft } from './ProjectSourceView'
 import { ClarificationPanel } from './ClarificationPanel'
 import { StyleGallery } from './StyleGallery'
+import { AssetPanel } from './AssetPanel'
 
 const USER_ID = process.env.NEXT_PUBLIC_DEMO_USER_ID || 'user-demo-001'
 const PROMPT_MAX_LENGTH = 2000
@@ -23,7 +24,19 @@ const PROMPT_MIN_HEIGHT = 88
 const DEFAULT_CHAT_WIDTH = 35
 const MIN_CHAT_WIDTH = 30
 const MAX_CHAT_WIDTH = 60
+const NO_ASSETS: ProjectAsset[] = []
 const NO_WIDGETS: Record<string, VisualWidget> = {}
+
+type ComposerSelection = NonNullable<WorkspaceEditRequest['selection']> & {
+  type: string
+  preview: string
+  version: string
+}
+
+function assetMention(name: string) {
+  const escaped = name.replace(/[.*+?^$\{\}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?<![\\w@])@(?:"${escaped}"|“${escaped}”|${escaped}(?![\\w-]|\\.[\\w]))`, 'gi')
+}
 
 type ChatMessage = { prompt: string; status: 'pending' | 'success' | 'error'; reply: string }
 
@@ -32,6 +45,7 @@ const tabClass = (active: boolean) =>
   (active ? 'bg-[#804925] text-white shadow-sm' : 'text-clay-900 hover:bg-white/50')
 
 const iconPaths = {
+  attach: 'M8 13.5l6.2-6.2a2 2 0 0 1 2.8 2.8L9 18a3.5 3.5 0 0 1-5-5l8.5-8.5a5 5 0 0 1 7 7l-8 8',
   build: 'M6 4l14 8-14 8z',
   chat: 'M20 11.5a7.5 7.5 0 0 1-7.5 7.5H5l1.5-3A7.5 7.5 0 1 1 20 11.5Z',
   close: 'm6 6 12 12M18 6 6 18',
@@ -114,6 +128,15 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   const [actionError, setActionError] = useState<string>()
   const [editMode, setEditMode] = useState(false)
   const [selectedWidget, setSelectedWidget] = useState<string>()
+  const [assetsOpen, setAssetsOpen] = useState(false)
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false)
+  const [attachedAssets, setAttachedAssets] = useState<string[]>([])
+  const [widgetContext, setWidgetContext] = useState<ComposerSelection>()
+  const [cursor, setCursor] = useState(0)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const [projectKey, setProjectKey] = useState('')
+  const [keyCopied, setKeyCopied] = useState(false)
+  const [unlockOpen, setUnlockOpen] = useState(false)
   const [sourceTarget, setSourceTarget] = useState<{ path: string; line: number }>()
   const [sourcePath, setSourcePath] = useState('lib/main.dart')
   const [sourceDraft, setSourceDraft] = useState<SourceDraft>()
@@ -149,6 +172,18 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   const info = workspace.data
   const active = info?.active
   const version = info && { appId: info.id, id: info.version_id, previewId: info.preview_id }
+  const assets = useQuery({
+    queryKey: ['project-assets', appId],
+    queryFn: () => apiClient.listAssets(appId!),
+    enabled: !!version,
+    retry: (count, error) => count < 1 && !(error instanceof APIError && error.status === 403),
+  })
+  const library = assets.data ?? NO_ASSETS
+  const referenced = library.filter((asset) => attachedAssets.includes(asset.id) || assetMention(asset.name).test(prompt))
+  const pendingMention = /(?:^|[\s(])(@"[^"\n]*|@[\w.-]*)$/.exec(prompt.slice(0, cursor))?.[1]
+  const matchingAssets = pendingMention && !library.some((asset) => assetMention(asset.name).test(pendingMention))
+    ? library.filter((asset) => asset.name.toLowerCase().includes(pendingMention.replace(/^@"?/, '').toLowerCase())).slice(0, 8)
+    : NO_ASSETS
   const preview = useFlutterPreview(version?.previewId ?? undefined)
   const currentPreview = useFlutterPreview(displayedId, editMode && !info?.visual_map_failed)
   const updatingFrame = !!displayedId && !!version?.previewId && displayedId !== version.previewId
@@ -172,6 +207,9 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   const visualWidgets = currentPreview.data?.visual_widgets
   const mapNeedsRefresh = currentPreview.data?.visual_map_needs_refresh
   const mapError = mapNeedsRefresh ? info?.visual_map_failed : undefined
+  const staleContext = !!widgetContext && (
+    widgetContext.version !== version?.id || widgetContext.preview !== version?.previewId
+  )
   const canEditFrame = !!version?.previewId && !!displayedId && !updatingFrame
   const name = info?.name || appName.trim() || 'My Wally App'
   const credentials = { provider, api_key: apiKey.trim() }
@@ -299,20 +337,75 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
   }, [version?.id, version?.previewId, active, info?.preview_failed])
 
   useEffect(() => {
+    if (lastTurn?.status === 'success' && version?.id !== lastAction?.base) {
+      setWidgetContext((context) => context?.version === lastAction?.base ? undefined : context)
+      if (lastAction?.action === 'edit') setAttachedAssets([])
+    }
     if (lastTurn?.status === 'success' && lastAction?.action === 'code') {
       setSourceDraft((draft) => draft?.revisionId === lastAction.base ? undefined : draft)
     }
-  }, [lastTurn?.status, lastAction])
+  }, [lastTurn?.status, lastAction, version?.id])
+
+  function openComposer() {
+    setMobilePanel('Chat')
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }
+
+  function attachAsset(asset: ProjectAsset) {
+    if (!referenced.some((entry) => entry.id === asset.id) && referenced.length >= 8) {
+      setActionError('Attach up to eight assets at a time.')
+      return
+    }
+    setAttachedAssets((current) => current.includes(asset.id) ? current : [...current, asset.id])
+    setAttachmentsOpen(false)
+    openComposer()
+  }
+
+  function chooseMention(asset: ProjectAsset) {
+    if (!pendingMention) return
+    const mention = asset.name.includes(' ') ? `@"${asset.name}" ` : `@${asset.name} `
+    const start = cursor - pendingMention.length
+    setPrompt(prompt.slice(0, start) + mention + prompt.slice(cursor))
+    setCursor(start + mention.length)
+    setMentionIndex(0)
+    requestAnimationFrame(() => {
+      composerRef.current?.focus()
+      composerRef.current?.setSelectionRange(start + mention.length, start + mention.length)
+    })
+  }
+
+  async function refreshAssets() {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['project-assets', appId] }),
+      queryClient.invalidateQueries({ queryKey: ['app-workspace', appId] }),
+    ])
+  }
+
+  useEffect(() => {
+    if (version?.id) void queryClient.invalidateQueries({ queryKey: ['project-assets', appId] })
+  }, [version?.id, appId, queryClient])
+
+  async function unlockProject() {
+    if (!appId || !projectKey.trim()) return
+    apiClient.saveProjectKey(appId, projectKey.trim())
+    setProjectKey('')
+    setUnlockOpen(false)
+    await refreshAssets()
+  }
 
   async function sendPrompt() {
     const request = prompt.trim()
     if (!request || !canSend || submitting.current) return
+    if (staleContext) {
+      setActionError('Select the widget in the current preview or remove its context chip.')
+      return
+    }
     setActionError(undefined)
     if (!appId && request.length < 10) {
       setActionError('Describe your app in at least 10 characters.')
       return
     }
-    if (credentials.api_key.length < 10) {
+    if (credentials.api_key.length < 10 && !widgetContext) {
       setSettingsOpen(true)
       setActionError('Enter an API key to continue.')
       return
@@ -320,9 +413,17 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
     setSettingsOpen(false)
     if (version) {
       setPrompt('')
-      if (!await queueProjectAction({ action: 'edit', prompt: request, ...credentials }, version.id, version.appId)) {
-        setPrompt(request)
-      }
+      const accepted = await queueProjectAction({
+        action: 'edit', prompt: request, ...credentials,
+        asset_ids: referenced.map((asset) => asset.id),
+        ...(widgetContext ? {
+          preview_id: widgetContext.preview,
+          selection: { widget: widgetContext.widget, scope: widgetContext.scope, repeated: widgetContext.repeated, use_site: widgetContext.use_site },
+        } : {}),
+      }, version.id, version.appId)
+      if (!accepted) setPrompt(request)
+      else setAttachedAssets(referenced.map((asset) => asset.id))
+
       return
     }
     submitting.current = true
@@ -690,6 +791,18 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
           </button>
         </header>
 
+        {(unlockOpen || (workspace.error instanceof APIError && workspace.error.status === 403)) && (
+          <form className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[#ead3bd] bg-[#fff8ef] p-2 text-sm"
+            onSubmit={(event) => { event.preventDefault(); void unlockProject() }}>
+            <label className="flex min-w-0 flex-1 items-center gap-2">
+              Project access key
+              <input type="password" value={projectKey} autoComplete="off" onChange={(event) => setProjectKey(event.target.value)}
+                className="min-w-0 flex-1 rounded border border-[#dec2a9] px-2 py-1" />
+            </label>
+            <button disabled={!projectKey.trim()} className={tabClass(true)}>Open project</button>
+            {unlockOpen && <button type="button" className={tabClass(false)} onClick={() => setUnlockOpen(false)}>Close</button>}
+          </form>
+        )}
         {actionError && (
           <p role="alert" className="mb-2 shrink-0 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-800">
             {actionError}
@@ -753,6 +866,16 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                     options={[...LLM_PROVIDERS]} disabled={busy} className="!py-2 text-sm" />
                   <Input label="API key" type="password" autoComplete="off" value={apiKey}
                     onChange={(event) => setApiKey(event.target.value)} disabled={busy} className="!py-2 text-sm" />
+                  {appId && apiClient.getProjectKey(appId) && (
+                    <button type="button" className="text-xs text-clay-800 underline" onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(apiClient.getProjectKey(appId) ?? '')
+                        setKeyCopied(true)
+                      } catch {
+                        setActionError('Wally couldn’t copy the project key.')
+                      }
+                    }}>{keyCopied ? 'Project key copied' : 'Copy project access key'}</button>
+                  )}
                 </div>
               )}
               <ol className="space-y-5" aria-live="polite">
@@ -787,11 +910,76 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
               {dirtyCode && (
                 <p className="mb-2 text-xs text-clay-800">Save or discard your Dart draft to continue.</p>
               )}
+              {(widgetContext || referenced.length > 0) && (
+                <div className="mb-2 flex flex-wrap gap-1" aria-label="Chat context">
+                  {widgetContext && (
+                    <span className="flex items-center gap-1 rounded-lg bg-[#f0dac5] px-2 py-1 text-xs text-clay-900">
+                      {widgetContext.type}{staleContext ? ' · Select again' : ''}
+                      {!staleContext && (
+                        <select aria-label="Widget edit scope" className="rounded bg-[#fff8ef]" value={widgetContext.scope ?? ''}
+                          onChange={(event) => setWidgetContext({ ...widgetContext, scope: (event.target.value || undefined) as ComposerSelection['scope'] })}>
+                          <option value="">Selected widget</option>
+                          <option value="instance">This instance</option>
+                          <option value="shared">All instances</option>
+                        </select>
+                      )}
+                      <button type="button" aria-label="Remove widget context" onClick={() => setWidgetContext(undefined)}>×</button>
+                    </span>
+                  )}
+                  {referenced.map((asset) => (
+                    <span key={asset.id} className="flex items-center gap-1 rounded-lg bg-[#f0dac5] px-2 py-1 text-xs text-clay-900">
+                      {asset.name}
+                      <button type="button" aria-label={`Remove ${asset.name}`} onClick={() => {
+                        setAttachedAssets((current) => current.filter((id) => id !== asset.id))
+                        setPrompt((current) => current.replace(assetMention(asset.name), ''))
+                      }}>×</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {(attachmentsOpen || matchingAssets.length > 0) && (
+                <ul aria-label={attachmentsOpen ? 'Attach an asset' : 'Asset suggestions'}
+                  className="mb-1 max-h-36 overflow-auto rounded-lg border border-[#ead3bd] bg-[#fffaf4] p-1 text-xs text-clay-900">
+                  {(attachmentsOpen ? library : matchingAssets).map((asset, index) => (
+                    <li key={asset.id}>
+                      <button type="button" className={`w-full rounded px-2 py-1.5 text-left hover:bg-[#f4e3d1] ${!attachmentsOpen && index === mentionIndex ? 'bg-[#f4e3d1]' : ''}`}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => attachmentsOpen ? attachAsset(asset) : chooseMention(asset)}>{asset.name}</button>
+                    </li>
+                  ))}
+                  {attachmentsOpen && !library.length && (
+                    <li><button type="button" className="px-2 py-1.5 underline" onClick={() => {
+                      setAttachmentsOpen(false); setAssetsOpen(true); setMobilePanel('Workspace')
+                    }}>Open the Assets panel</button></li>
+                  )}
+                </ul>
+              )}
               <div className="flex items-end gap-2 rounded-2xl border border-[#dcbfa4] bg-[#fffaf4] p-1.5 focus-within:ring-2 focus-within:ring-clay-200 [&>div]:min-w-0 [&>div]:flex-1">
+                {version && (
+                  <button type="button" aria-label="Attach an asset" aria-expanded={attachmentsOpen}
+                    className="grid h-10 w-8 shrink-0 place-items-center rounded text-clay-800 hover:bg-[#f4e3d1]"
+                    onClick={() => setAttachmentsOpen(!attachmentsOpen)}><BuilderIcon name="attach" /></button>
+                )}
                 <Textarea ref={composerRef} aria-label={version ? 'Request a change' : 'Describe your app'} value={prompt}
                   disabled={analyzing || !!clarification}
-                  onChange={(event) => setPrompt(event.target.value)} maxLength={PROMPT_MAX_LENGTH} rows={2}
+                  onChange={(event) => {
+                    setPrompt(event.target.value); setCursor(event.target.selectionStart); setMentionIndex(0)
+                  }} onSelect={(event) => setCursor(event.currentTarget.selectionStart)} maxLength={PROMPT_MAX_LENGTH} rows={2}
                   onKeyDown={(event) => {
+                    if (matchingAssets.length && !attachmentsOpen && !event.nativeEvent.isComposing) {
+                      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                        event.preventDefault()
+                        const direction = event.key === 'ArrowDown' ? 1 : -1
+                        setMentionIndex((index) => (index + direction + matchingAssets.length) % matchingAssets.length)
+                        return
+                      }
+                      if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
+                        event.preventDefault()
+                        chooseMention(matchingAssets[mentionIndex] ?? matchingAssets[0])
+                        return
+                      }
+                      if (event.key === 'Escape') setCursor(0)
+                    }
                     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                       event.preventDefault()
                       void sendPrompt()
@@ -867,6 +1055,10 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                 ))}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {version && (
+                  <button type="button" aria-expanded={assetsOpen} onClick={() => setAssetsOpen(!assetsOpen)}
+                    className={tabClass(assetsOpen)}>Assets</button>
+                )}
                 {tab === 'Preview' && version && (
                   <>
                     <button type="button" aria-pressed={editMode} onClick={toggleVisualMode}
@@ -906,7 +1098,13 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
               </div>
             </header>
 
-            {((lastAction && ['visual', 'code', 'undo', 'redo'].includes(lastAction.action) && lastTurn?.status === 'error') ||
+            {version && assetsOpen && (
+              <AssetPanel appId={version.appId} revisionId={version.id} assets={library} busy={!canSend}
+                loading={assets.isPending} error={assets.error} onRefresh={refreshAssets} onAttach={attachAsset}
+                onEdit={(edit) => setLastAction({ id: edit.id, base: version.id, action: edit.action })}
+                onUnlock={() => setUnlockOpen(true)} />
+            )}
+            {((lastAction && ['visual', 'code', 'undo', 'redo', 'asset_replace'].includes(lastAction.action) && lastTurn?.status === 'error') ||
                 (actionError && (editMode || tab === 'Code'))) && (
               <p role="alert" className="shrink-0 border-b border-[#edd9c7] bg-[#fff7ee] px-4 py-2 text-sm text-red-800">
                 {actionError || lastTurn?.reply}
@@ -963,6 +1161,11 @@ function BuilderWorkspace({ onClose, initialAppId, onAppOpen, initialPrompt = ''
                           selectedId: selectedWidget,
                           onSelect: setSelectedWidget,
                           onChange: applyVisual,
+                          onPrompt: (widget, metadata, repeated, useSite) => {
+                            if (!version?.previewId || id !== version.previewId) return
+                            setWidgetContext({ widget, type: metadata.type, repeated, use_site: useSite, version: version.id, preview: id })
+                            openComposer()
+                          },
                           onSource: (path) => {
                             setSourceTarget({ path, line: selectedWidget ? widgets[selectedWidget]?.line ?? 1 : 1 })
                             setTab('Code')

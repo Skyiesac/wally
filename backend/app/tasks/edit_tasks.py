@@ -8,6 +8,9 @@ from pathlib import Path
 from sqlalchemy import select
 
 from app.build import live_preview, visual_preview
+from app.build.project_assets import (
+    MEDIA_TYPES, asset_blobs, asset_pubspec, describe_asset, discard_unreferenced_blob, referenced_assets, write_assets,
+)
 from app.build.project_source import app_project_config, latest_app_version
 from app.build.style_theme import THEME_PATH, attach_default_theme, has_style_theme, render_theme
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
@@ -19,7 +22,8 @@ from app.generation.project_editor import (
 )
 from app.generation.requirements import ProjectRequirements, RequirementAnswer
 from app.generation.styles import StyleId
-from app.models.app_models import App, AppEdit, AppVersion, generate_uuid
+from app.generation.widget_context import simple_widget_edit, widget_context
+from app.models.app_models import App, AppEdit, AppVersion, ProjectAsset, generate_uuid
 from app.tasks.build_tasks import (
     FLUTTER_WEB_PREVIEW_COMMAND, PREVIEW_ROOT, _compile_preview, _compiler_error_summary, _dart_compiler_diagnostics,
     _docker_build_command, _run_preview_command, stage_preview,
@@ -114,13 +118,40 @@ def _progress(edit_id: str, message: str, *, repairing: bool = False) -> None:
 
 
 def _plan(files: dict, history: list, prompt: str, provider: str, key: str, feedback: str = "", *,
-          timeout: int = 300, requirements: dict | None = None):
+          timeout: int = 300, requirements: dict | None = None, **context):
     async def request():
         return await asyncio.wait_for(
-            propose_edit(files, history, prompt, provider, key, feedback, requirements=requirements), timeout=timeout,
+            propose_edit(files, history, prompt, provider, key, feedback, requirements=requirements, **context), timeout=timeout,
         )
 
     return asyncio.run(request())
+
+
+def _answer_edit(app_id: str, base_id: str, edit_id: str, answer: str) -> None:
+    with SessionLocal.begin() as db:
+        db.scalar(select(App).where(App.id == app_id).with_for_update())
+        job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
+        if job:
+            expire_edit(job)
+        if job is None or job.status != "working":
+            return
+        latest = latest_app_version(db, app_id)
+        if latest is None or latest.id != base_id:
+            raise ProjectEditError("Another change was saved first. Review the latest version and try again.")
+        job.status = "success"
+        job.message = answer
+        job.payload = {}
+
+
+def _prepare_assets(project: Path, files: dict, available: dict, blobs: dict) -> tuple[dict, dict]:
+    try:
+        required = referenced_assets(files, available)
+        pubspec = asset_pubspec(files["pubspec.yaml"], required)
+        if available:
+            write_assets(project, required, blobs)
+        return required, {**files, "pubspec.yaml": pubspec}
+    except ValueError as error:
+        raise ProjectEditError(str(error)) from error
 
 
 def _apply_style(files: dict[str, str], style_id: StyleId) -> dict[str, str]:
@@ -138,6 +169,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
     published = False
     claimed = False
     live_session = None
+    replacement_asset = None
     try:
         with SessionLocal.begin() as db:
             job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
@@ -157,7 +189,22 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             job.message = "Reviewing the existing project…" if job.action == "edit" else "Preparing Flutter…"
             action, prompt, payload = job.action, job.prompt, job.payload
             app_id, base_id = app.id, base.id
+            base_assets = (base.generation_metadata or {}).get("assets", {})
             config = app_project_config(db, app, "1.0.0", target)
+            available_assets = {**config.project_assets, **payload.get("assets", {})}
+            if action == "code":
+                rows = db.scalars(select(ProjectAsset).where(ProjectAsset.app_id == app_id, ~ProjectAsset.deleted))
+                for row in rows:
+                    asset = describe_asset(row)
+                    if row.id not in available_assets and (asset["path"] in payload["source"] or
+                            asset["family"] and asset["family"] in payload["source"]):
+                        available_assets[row.id] = asset
+            if action == "asset_replace":
+                replacement_asset = payload["asset"]
+                available_assets[replacement_asset["id"]] = replacement_asset
+            blobs = {**config.asset_blobs, **asset_blobs(
+                db, app_id, {id_: asset for id_, asset in available_assets.items() if asset["blob_id"] not in config.asset_blobs},
+            )}
             requirements = ProjectRequirements.model_validate((target.generation_metadata or {}).get("requirements", {}))
             history = [{"request": app.original_prompt, "reply": "App created."}]
             if action == "edit":
@@ -214,15 +261,72 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
         files = original
         overrides = dict(config.project_files)
         reply = {
+            "asset_replace": "Replaced the asset.",
             "preview": "Preview ready.", "restore": "Restored the selected version.",
             "text": "Saved the text changes.", "code": "Saved the Dart source.",
             "visual": "Saved the visual change.", "undo": "Undid the visual change.", "redo": "Redid the visual change.",
         }.get(action)
         design_context = None
         restyling = False
-        if action == "edit":
+        edit_context = {}
+        deterministic = None
+        if payload.get("selection"):
+            manifest = PREVIEW_ROOT / payload["preview_id"] / "web" / visual_preview.MANIFEST
+            selection = widget_context(files, manifest, payload["selection"], base_id)
+            edit_context["selection"] = selection
+            if selection["shared"] and selection["scope"] is None:
+                _answer_edit(app_id, base_id, edit_id,
+                             "This widget is used in multiple places. Edit all instances, or select the instance’s enclosing widget for a local change?")
+                return
+            if selection["shared"] and selection["scope"] == "instance" and not selection["use_site"]:
+                _answer_edit(app_id, base_id, edit_id,
+                             "This selection maps to shared Dart source. Select a widget at the call site or describe which use to customize from its enclosing screen.")
+                return
+            if not (selection["shared"] and selection["scope"] == "instance"):
+                deterministic = simple_widget_edit(prompt, selection["id"], payload.get("assets", {}))
+                site = visual_preview.editor_manifest(manifest).get(selection["id"], {}) if deterministic else {}
+                if deterministic and deterministic["operation"] == "property" and not any(
+                    field["id"] == deterministic["property"] for field in site.get("properties", [])
+                ):
+                    deterministic = None
+                if deterministic and deterministic["operation"] == "asset":
+                    font = bool(deterministic["asset"]["family"])
+                    supported = site.get("acceptsFont" if font else "acceptsImage", site.get("editable"))
+                    types = {"Text"} if font else {"Image", "SvgPicture", "Icon"}
+                    if not supported or selection["type"] not in types:
+                        deterministic = None
+            if not deterministic and not api_key:
+                raise ProjectEditError("Enter an API key in App settings for this widget change.")
+        if payload.get("assets"):
+            attached = list(payload["assets"].values())
+            metadata = []
+            remaining = 8 * 1024 * 1024
+            images = []
+            for asset in attached:
+                mime = MEDIA_TYPES[asset["extension"]]
+                data = blobs[asset["blob_id"]]
+                asset_context = {key: value for key, value in asset.items() if key != "blob_id"}
+                if mime in {"image/png", "image/jpeg", "image/webp"} and len(data) <= min(remaining, 4 * 1024 * 1024):
+                    images.append((mime, data))
+                    asset_context["image_input"] = len(images)
+                    remaining -= len(data)
+                metadata.append(asset_context)
+            edit_context["assets"] = metadata
+            edit_context["images"] = images
+        if deterministic:
+            stage_preview(edit_id)
+            _progress(edit_id, "Applying the change to Dart source…")
+            _run_preview_command(_command(project, "flutter pub get"), project)
+            path, replacement = visual_preview.change_source(project, manifest, deterministic)
+            files = apply_changes(files, [ProjectChange(
+                path=path, action="replace", before=files[path], after=replacement,
+            )], normalize=False)
+            reply = "Updated the selected widget."
+        elif action == "edit":
             answers = [RequirementAnswer.model_validate(answer) for answer in payload.get("clarification_answers", [])]
             requested_preset = StyleId(payload["style_id"]) if payload.get("style_id") else None
+            if payload.get("selection") and requested_preset:
+                raise ProjectEditError("Clear the widget selection to apply a project-wide style.")
             restyling = bool(requested_preset and requested_preset != requirements.style_id)
             if restyling and requested_preset:
                 requirements.style_id = requested_preset
@@ -234,25 +338,13 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 "requested_preset": requested_preset,
             }
             try:
-                plan, revised = _plan(files, history, prompt, provider, api_key, requirements=design_context)
+                plan, revised = _plan(files, history, prompt, provider, api_key, requirements=design_context, **edit_context)
             except ProjectEditError:
                 raise
             except Exception as error:
                 raise ProjectEditError(GenerationOrchestrator._provider_error_message(provider, error)) from error
             if plan.answer and not requested_preset:
-                with SessionLocal.begin() as db:
-                    db.scalar(select(App).where(App.id == app_id).with_for_update())
-                    job = db.scalar(select(AppEdit).where(AppEdit.id == edit_id).with_for_update())
-                    if job:
-                        expire_edit(job)
-                    if job is None or job.status != "working":
-                        return
-                    latest = latest_app_version(db, app_id)
-                    if latest is None or latest.id != base_id:
-                        raise ProjectEditError("Another change was saved first. Review the latest version and try again.")
-                    job.status = "success"
-                    job.message = plan.answer
-                    job.payload = {}
+                _answer_edit(app_id, base_id, edit_id, plan.answer)
                 return
             files = revised
             if not requested_preset and plan.style_id and plan.style_id != requirements.style_id:
@@ -274,7 +366,10 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 _progress(edit_id, "Applying the change to Dart source…")
                 _run_preview_command(_command(project, "flutter pub get"), project)
                 manifest = PREVIEW_ROOT / payload["preview_id"] / "web" / visual_preview.MANIFEST
-                path, replacement = visual_preview.change_source(project, manifest, payload["operation"])
+                operation = payload["operation"]
+                if operation["operation"] == "asset":
+                    operation = {**operation, "asset": available_assets[operation["asset_id"]]}
+                path, replacement = visual_preview.change_source(project, manifest, operation)
             else:
                 path = payload.get("path", WIDGET)
                 replacement = payload["source"]
@@ -296,8 +391,16 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 normalize=action == "text", allow_empty=action == "code",
             )
 
+        project_assets, files = _prepare_assets(project, files, available_assets, blobs)
+        if edit_context.get("assets") and action == "edit" and not deterministic and plan.changes:
+            changed_source = {path: text for path, text in files.items() if text != original.get(path)}
+            if not referenced_assets(changed_source, available_assets).keys() & payload["assets"].keys():
+                raise ProjectEditError("The proposed edit didn’t use any of the supplied assets in its changes.")
         _write_changes(project, original, files)
-        resident = live_preview.for_revision(app_id, base_id) if action in live_preview.LIVE_ACTIONS else None
+        assets_unchanged = project_assets == base_assets
+        can_restart = assets_unchanged and action in live_preview.LIVE_ACTIONS
+        # An asset revision must be validated and compiled with its own asset bundle.
+        resident = live_preview.for_revision(app_id, base_id) if can_restart else None
         if resident:
             if action != "visual":
                 _run_preview_command(_command(project, "flutter pub get"), project)
@@ -318,16 +421,16 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
         try:
             if live_session is None:
                 _progress(edit_id, message)
-                _validate_and_render(project, edit_id, action=action, dependencies_ready=action == "visual")
+                _validate_and_render(project, edit_id, action=action, dependencies_ready=action == "visual" and files.get("pubspec.yaml") == original.get("pubspec.yaml"))
         except subprocess.CalledProcessError as error:
-            if action not in {"edit", "preview"} or not api_key:
+            if action not in {"edit", "preview"} or not api_key or deterministic:
                 raise
             output = _compiler_error_summary(error.output or "")[:4500]
             logger.info("Project edit %s needs a Flutter repair: %s", edit_id, output[:1500])
             _progress(edit_id, "Asking the AI provider to repair a Flutter error…", repairing=True)
             try:
                 plan, repaired = _plan(files, history, prompt, provider, api_key, output,
-                                       timeout=REPAIR_TIMEOUT, requirements=design_context)
+                                       timeout=REPAIR_TIMEOUT, requirements=design_context, **edit_context)
             except TimeoutError as repair_error:
                 raise ProjectEditError(REPAIR_TIMEOUT_MESSAGE) from repair_error
             except ProjectEditError:
@@ -344,6 +447,9 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             for name, content in files.items():
                 (project / name).write_text(content)
             shutil.rmtree(project / "build/web", ignore_errors=True)
+            project_assets, repaired = _prepare_assets(project, repaired, available_assets, blobs)
+            if payload.get("assets") and not project_assets.keys() & payload["assets"].keys():
+                raise ProjectEditError("The repaired edit didn’t use any of the supplied assets.")
             _write_changes(project, files, repaired)
             files = repaired
             _progress(edit_id, "Checking the repaired Flutter project…")
@@ -373,6 +479,10 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             if locked_app is None or latest is None or latest.id != base_id:
                 raise ProjectEditError("Another change was saved first. Review the latest version and try again.")
             metadata = {**(latest.generation_metadata or {}), "project_files": overrides, "preview_id": edit_id}
+            if project_assets:
+                metadata["assets"] = project_assets
+            else:
+                metadata.pop("assets", None)
             if requirements.style_id or requirements.answers or requirements.followup_answers:
                 metadata["requirements"] = requirements.model_dump(mode="json")
             else:
@@ -383,7 +493,7 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
             else:
                 undo = metadata.get("visual_undo", [])
                 redo = metadata.get("visual_redo", [])
-                if action == "visual":
+                if action in {"visual", "edit", "asset_replace", "code", "text", "restore"}:
                     undo, redo = [*undo, latest.id], []
                 elif action == "undo":
                     undo, redo = undo[:-1], [*redo, latest.id]
@@ -399,6 +509,13 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                     id=new_version_id, app_id=app_id, version_number=latest.version_number + 1,
                     prompt=prompt[:2000], generated_code=config.generated_code, generation_metadata=metadata,
                 ))
+                if action == "asset_replace":
+                    row = db.get(ProjectAsset, replacement_asset["id"])
+                    if row is None or row.app_id != app_id:
+                        raise ProjectEditError("This asset is no longer available.")
+                    previous = row.blob_id
+                    row.blob_id = replacement_asset["blob_id"]
+                    discard_unreferenced_blob(db, app_id, previous)
                 locked_app.generated_code = config.generated_code
                 locked_app.updated_at = datetime.utcnow()
             job.status = "success"
@@ -425,6 +542,8 @@ def edit_app_project(edit_id: str, provider: str | None = None, api_key: str | N
                 job.status = "error"
                 job.message = message
                 job.payload = {}
+            if replacement_asset:
+                discard_unreferenced_blob(db, app_id, replacement_asset["blob_id"])
     finally:
         if live_session and not published:
             live_session.close()

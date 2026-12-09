@@ -7,6 +7,8 @@ import yaml
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.build.visual_preview import PROBE
+from app.generation.widget_context import changed_ranges
+from app.llm.base import ImageInput
 from app.config import settings
 from app.generation.styles import StyleId
 from app.llm.providers import get_provider
@@ -66,6 +68,7 @@ class EditPlan(BaseModel):
     read: list[str] = Field(default_factory=list, max_length=15)
     changes: list[ProjectChange] = Field(default_factory=list, max_length=80)
     summary: str = Field(default="", max_length=500)
+    supporting_changes: dict[str, str] = Field(default_factory=dict, max_length=5)
     answer: Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)] = ""
     style_id: StyleId | None = None
 
@@ -173,6 +176,7 @@ def validate_dependencies(before: str, after: str) -> None:
 async def propose_edit(
     files: dict[str, str], history: list[dict], request: str, provider_name: str, key: str,
     diagnostics: str = "", *, requirements: dict | None = None,
+    selection: dict | None = None, assets: list[dict] | None = None, images: list[ImageInput] | None = None,
 ) -> tuple[EditPlan, dict[str, str]]:
     provider = get_provider(provider_name, key, temperature=0.1, max_tokens=settings.LLM_MAX_TOKENS)
     terms = {word for word in re.findall(r"[a-z0-9]+", request.lower()) if len(word) >= 4}
@@ -195,7 +199,30 @@ async def propose_edit(
                 remaining -= len(files[path])
         return context
 
-    context = select_context([*entry_points, *failing_files, *ranked[:3], "lib/generated_app.dart"])
+    selected_path = [selection["path"]] if selection else []
+    if selection and selection.get("use_site"):
+        selected_path.insert(0, selection["use_site"]["path"])
+    context = select_context([*selected_path, *entry_points, *failing_files, *ranked[:3], "lib/generated_app.dart"])
+    system = SYSTEM_PROMPT
+    if selection:
+        system += """
+The selected widget identifies the scope of this request. Modify its exact source site.
+Keep other screens, styles, callbacks and behavior as they are. Use 'supporting_changes'
+to map each file path with edits outside the selected expression to the specific technical reason (imports,
+a callback, shared state, or dependencies). Do not create/delete screens or change global
+styles. For instance scope on a shared component, change only the indicated call site,
+adding a backward-compatible opt-in to the shared widget if needed. If no unique call
+site is identifiable, answer with a short clarifying question with no changes. In shared
+scope, update the component implementation only as needed to affect all instances.
+"""
+    if assets:
+        system += """
+Use the provided asset metadata as the authoritative list for attachments and @mentions.
+Use Image.asset(path) or AssetImage(path) for raster images and SvgPicture.asset(path)
+with the flutter_svg import for SVGs. Use the exact family for fonts. Wally registers
+these files, font families and flutter_svg in pubspec.yaml. Do not invent asset paths,
+substitute network images or placeholders, or add unrelated files for supplied assets.
+"""
     seen_files = set(context)
     reads_remaining = 2
     rejected: PatchMatchError | None = None
@@ -216,8 +243,11 @@ async def propose_edit(
             "selected_files": context,
             "validation_feedback": diagnostics,
             "patch_feedback": patch_feedback,
+            **({"widget_selection": selection} if selection else {}),
+            **({"referenced_assets": assets} if assets else {}),
         }, ensure_ascii=False)
-        raw = (await provider.generate(prompt, SYSTEM_PROMPT)).strip()
+        raw = (await provider.generate_with_images(prompt, system, images) if images
+               else await provider.generate(prompt, system)).strip()
         if raw.startswith("```"):
             raw = raw.partition("\n")[2].rpartition("```")[0]
         elif not raw.startswith("{"):
@@ -227,12 +257,14 @@ async def propose_edit(
             plan = EditPlan.model_validate_json(raw)
         except ValueError as error:
             raise ProjectEditError("Wally received an incomplete code change. Try a more focused request.") from error
+        if selection and plan.style_id:
+            raise ProjectEditError("A selected-widget edit cannot apply a project-wide style.")
         if plan.read:
             if not reads_remaining:
                 break
             requested = [path for path in plan.read if path in files and path not in seen_files]
             focused = [rejected.path] if rejected else []
-            next_context = select_context([*focused, *requested, *entry_points, *context])
+            next_context = select_context([*selected_path, *focused, *requested, *entry_points, *context])
             if not any(path in next_context for path in requested):
                 break
             reads_remaining -= 1
@@ -242,7 +274,10 @@ async def propose_edit(
         if rejected is not None and not plan.changes and (not plan.answer or diagnostics):
             raise rejected
         try:
-            return plan, apply_changes(files, plan.changes) if plan.changes else files
+            updated = apply_changes(files, plan.changes, normalize=not selection) if plan.changes else files
+            if selection and plan.changes:
+                enforce_selection(files, updated, plan, selection, repair=bool(diagnostics))
+            return plan, updated
         except PatchMatchError as error:
             if rejected is not None:
                 raise
@@ -252,3 +287,25 @@ async def propose_edit(
     if rejected is not None:
         raise rejected
     raise ProjectEditError("Wally could not identify a focused set of files for this change.")
+
+
+
+def enforce_selection(before: dict, after: dict, plan: EditPlan, selection: dict, *, repair: bool) -> None:
+    target = selection["use_site"] if selection.get("scope") == "instance" and selection.get("shared") else selection
+    if not target:
+        raise ProjectEditError("Select a unique call site for the shared component.")
+    path = target["path"]
+    changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    if any(change.action == "delete" for change in plan.changes):
+        raise ProjectEditError("A selected-widget edit cannot delete source files.")
+    supporting = changed - {path}
+    if len(supporting) > 4 or any(not plan.supporting_changes.get(name, "").strip() for name in supporting):
+        raise ProjectEditError("Wally couldn’t justify the supporting changes outside the selected Dart file.")
+    if repair:
+        return
+    ranges = list(changed_ranges(before[path], after[path]))
+    if not any(start <= target["end"] and end >= target["start"] for start, end in ranges):
+        raise ProjectEditError("The proposed edit did not change the selected widget.")
+    if any(start < target["start"] or end > target["end"] for start, end in ranges):
+        if not plan.supporting_changes.get(path, "").strip():
+            raise ProjectEditError("Wally couldn’t justify the edits outside the selected widget.")

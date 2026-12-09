@@ -22,7 +22,7 @@ from app.database import SessionLocal
 from app.llm.prompts import BUILD_REPAIR_SYSTEM_PROMPT
 from app.llm.providers import get_provider
 from app.config import settings
-from app.models.app_models import Build, BuildStatus
+from app.models.app_models import Build, BuildStatus, ProjectAccess
 from app.storage.providers import get_storage_provider
 from app.tasks.celery_app import celery_app
 from app.validation.validators import normalize_generated_dart, validate_dart_code
@@ -70,14 +70,14 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
         self.db.commit()
         return {"build_id": build_id, "status": status}
 
+    # This legacy socket takes an unauthenticated user ID. Private build
+    # artifacts use the existing authenticated workspace and build polling.
+    broadcast = self.db.get(ProjectAccess, build.app_id) is None
     build.status = BuildStatus.BUILDING
     build.started_at = datetime.utcnow()
     self.db.commit()
-    _fire_and_forget(
-        lambda: send_build_event(
-            {"type": "build_started", "build_id": build_id}, build.user_id
-        )
-    )
+    if broadcast:
+        _fire_and_forget(lambda: send_build_event({"type": "build_started", "build_id": build_id}, build.user_id))
 
     project_dir = None
     retrying = False
@@ -118,9 +118,8 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
             except OSError:
                 logger.exception("Could not stage Flutter preview for build %s", build_id)
             self.db.commit()
-            _fire_and_forget(
-                lambda: _notify_build_complete(build_id, build.user_id)
-            )
+            if broadcast:
+                _fire_and_forget(lambda: _notify_build_complete(build_id, build.user_id))
             if preview_staged:
                 preview_owns_project = _queue_build_preview(build_id, result["runner"])
         else:
@@ -148,12 +147,10 @@ def build_apk(self, build_id: str, ai_provider: str | None = None, ai_api_key: s
         build.status = BuildStatus.FAILED
         build.completed_at = datetime.utcnow()
         self.db.commit()
-        _fire_and_forget(
-            lambda: send_build_event(
-                {"type": "build_failed", "build_id": build_id, "error": build.error_log},
-                build.user_id,
-            )
-        )
+        if broadcast:
+            _fire_and_forget(lambda: send_build_event(
+                {"type": "build_failed", "build_id": build_id, "error": build.error_log}, build.user_id,
+            ))
     finally:
         if project_dir is not None and not retrying and not preview_owns_project:
             shutil.rmtree(project_dir, ignore_errors=True)

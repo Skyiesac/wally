@@ -3,12 +3,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from fastapi.responses import FileResponse
 from kombu.exceptions import OperationalError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.api.project_access import require_project_access
 from app.api.schemas import BuildRequest, BuildResponse
 from app.build.project_source import ProjectSource, app_project_config, latest_app_version, project_source_key
 from app.build.template_manager import FLUTTER_TEMPLATE_DIR, TemplateManager
@@ -26,12 +27,14 @@ async def create_build(
     request: BuildRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    x_wally_project_key: str | None = Header(default=None),
 ):
     """Trigger APK build."""
     app = db.scalar(select(App).where(App.id == request.app_id).with_for_update())
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
-    user = db.get(User, request.user_id)
+    require_project_access(db, app.id, x_wally_project_key)
+    user = db.get(User, app.user_id)
     enforce_build_credits = settings.ENVIRONMENT != "development"
     if enforce_build_credits and (user is None or user.build_credits <= 0):
         raise HTTPException(status_code=402, detail="Insufficient build credits")
@@ -50,7 +53,7 @@ async def create_build(
     build = Build(
         id=build_id,
         app_id=app.id,
-        user_id=request.user_id,
+        user_id=app.user_id,
         status=BuildStatus.PENDING,
         version=request.version,
         build_number=config.build_number,

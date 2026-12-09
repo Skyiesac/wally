@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app.build.project_assets import asset_pubspec, write_assets
 from app.build.style_theme import THEME_PATH, attach_default_theme, render_theme
 from app.generation.styles import StyleId
 from app.validation.validators import normalize_generated_dart
@@ -22,6 +23,8 @@ class ProjectConfig(BaseModel):
     version: str
     build_number: int
     style_id: StyleId | None = None
+    project_assets: dict = Field(default_factory=dict)
+    asset_blobs: dict[str, bytes] = Field(default_factory=dict, exclude=True)
     project_files: dict[str, str | None] = Field(default_factory=dict)
 
 
@@ -45,6 +48,11 @@ class TemplateManager:
         self._inject_main_activity(config, output_dir)
         self._create_local_properties(output_dir)
         self._apply_project_files(config, Path(output_dir))
+        if config.project_assets:
+            project = Path(output_dir)
+            write_assets(project, config.project_assets, config.asset_blobs)
+            pubspec = project / "pubspec.yaml"
+            pubspec.write_text(asset_pubspec(pubspec.read_text(), config.project_assets))
         return output_dir
 
     @staticmethod

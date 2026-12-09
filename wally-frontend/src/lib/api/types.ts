@@ -61,6 +61,7 @@ export interface GenerationResponse {
 }
 
 export interface App {
+  project_key?: string | null
   id: string
   name: string
   description: string
@@ -133,7 +134,7 @@ export interface BuildRequest {
 
 export interface WorkspaceTurn {
   id: string
-  action: 'edit' | 'preview' | 'text' | 'restore' | 'visual' | 'code' | 'undo' | 'redo' | 'map' | 'live'
+  action: 'asset_replace' | 'edit' | 'preview' | 'text' | 'restore' | 'visual' | 'code' | 'undo' | 'redo' | 'map' | 'live'
   prompt: string
   status: 'queued' | 'working' | 'success' | 'error'
   reply: string
@@ -169,6 +170,8 @@ export interface WorkspaceEditRequest {
   path?: string
   preview_id?: string
   visual?: VisualOperation
+  selection?: { widget: string; repeated?: boolean; use_site?: string; scope?: 'instance' | 'shared' }
+  asset_ids?: string[]
   version_id?: string
   provider?: LLMProvider
   api_key?: string
@@ -190,6 +193,8 @@ export interface VisualProperty {
 
 export interface VisualWidget {
   type: string
+  component?: string
+  custom?: boolean
   path: string
   line: number
   column: number
@@ -201,6 +206,8 @@ export interface VisualWidget {
   emptySlot: boolean
   insert: boolean
   constant: boolean
+  acceptsImage?: boolean
+  acceptsFont?: boolean
   canBeConst: boolean
   scope: string
   parent: string | null
@@ -211,7 +218,25 @@ export interface VisualWidget {
   duplicate: boolean
 }
 
+export const ASSET_KINDS = ['Image', 'Logo', 'Illustration', 'Icon', 'Font'] as const
+
+export interface ProjectAsset {
+  id: string
+  name: string
+  kind: typeof ASSET_KINDS[number]
+  extension: string
+  path: string
+  family: string | null
+  blob_id: string
+  revision: string
+  referenced: boolean
+  archived: boolean
+}
+
+export const ASSET_DRAG_TYPE = 'application/x-wally-asset'
+
 export type VisualOperation =
+  | { operation: 'asset'; widget: string; asset_id: string }
   | { operation: 'property'; widget: string; property: string; value: string }
   | { operation: 'resize'; widget: string; width: string; height: string }
   | { operation: 'move'; widget: string; target: string; index: number }

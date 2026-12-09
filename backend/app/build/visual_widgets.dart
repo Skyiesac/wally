@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/element/element.dart';
 import 'package:analyzer/dart/element/type.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:analyzer/src/dart/analysis/analysis_context_collection.dart';
@@ -117,7 +118,7 @@ Future<void> main(List<String> args) async {
           result.unit.directives.any((node) => node is PartOfDirective))
         continue;
       sources[path] = result.content;
-      result.unit.accept(WidgetSites(path, result, sites));
+      result.unit.accept(WidgetSites(project, path, result, sites));
     }
     if (mode == 'instrument' || mode == 'map') {
       final staged = Directory('$project/.wally-visual')..createSync();
@@ -215,8 +216,8 @@ String probeImport(String project) {
 }
 
 class WidgetSites extends RecursiveAstVisitor<void> {
-  WidgetSites(this.path, this.result, this.sites);
-  final String path;
+  WidgetSites(this.project, this.path, this.result, this.sites);
+  final String project, path;
   final ResolvedUnitResult result;
   final Map<String, Site> sites;
   late final checksum = digest(result.content);
@@ -227,9 +228,20 @@ class WidgetSites extends RecursiveAstVisitor<void> {
     final element = ctor.element?.enclosingElement;
     final type = element?.name;
     final uri = element?.library.uri.toString() ?? '';
+    final localWidget =
+        element is ClassElement &&
+        element.library.firstFragment.source.fullName.startsWith(
+          '$project/lib/',
+        ) &&
+        element.allSupertypes.any(isWidget) &&
+        !element.allSupertypes.any(
+          (type) => type.element.name == 'ParentDataWidget',
+        );
     if (type != null &&
-        supported.contains(type) &&
-        uri.startsWith('package:flutter/src/')) {
+        (localWidget ||
+            (supported.contains(type) &&
+                uri.startsWith('package:flutter/src/')) ||
+            (type == 'SvgPicture' && uri.startsWith('package:flutter_svg/')))) {
       final route = <String>[];
       AstNode current = node;
       for (
@@ -251,14 +263,23 @@ class WidgetSites extends RecursiveAstVisitor<void> {
       final id = digest(
         '$path:$type:${route.reversed.join('.')}',
       ).substring(0, 24);
-      sites[id] = Site(id, path, type, node, result, checksum);
+      sites[id] = Site(id, path, type, node, result, checksum, localWidget);
     }
     super.visitInstanceCreationExpression(node);
   }
 }
 
 class Site {
-  Site(this.id, this.path, this.type, this.node, this.result, this.checksum);
+  Site(
+    this.id,
+    this.path,
+    this.type,
+    this.node,
+    this.result,
+    this.checksum,
+    this.localWidget,
+  );
+  final bool localWidget;
   final String id, path, type, checksum;
   final InstanceCreationExpression node;
   final ResolvedUnitResult result;
@@ -360,9 +381,26 @@ class Site {
         single[containing.type] != null &&
         containing.arg(single[containing.type]!) == node;
     final location = result.lineInfo.getLocation(node.offset);
+    AstNode? declaration = node.parent;
+    while (declaration != null && declaration is! NamedCompilationUnitMember) {
+      declaration = declaration.parent;
+    }
+    final enclosing = node.thisOrAncestorOfType<ClassDeclaration>();
+    final superclass = enclosing?.extendsClause?.superclass;
+    final stateFor = superclass?.name.lexeme == 'State'
+        ? superclass?.typeArguments?.arguments.firstOrNull
+        : null;
+    final componentName =
+        stateFor?.toSource() ??
+        (declaration is NamedCompilationUnitMember
+            ? declaration.name.lexeme
+            : null);
     return {
-      'mappingVersion': 3,
+      'mappingVersion': 4,
       'type': type,
+      'component': componentName,
+      'custom': localWidget,
+      'repeating': !editable,
       'path': path,
       'line': location.lineNumber,
       'column': location.columnNumber,
@@ -377,6 +415,17 @@ class Site {
       'emptySlot': editable && slot != null,
       'insert': material,
       'constant': constantLayout,
+      'acceptsImage':
+          editable &&
+          !node.inConstantContext &&
+          {'Image', 'SvgPicture', 'Icon'}.contains(type),
+      'acceptsFont':
+          editable &&
+          type == 'Text' &&
+          material &&
+          (!(node.isConst || node.inConstantContext) ||
+              arg('style') == null ||
+              arg('style') is InstanceCreationExpression),
       'canBeConst': canBeConst(node),
       'scope': scope.map((node) => node.offset).join('.'),
       'parent': containing?.id,
@@ -508,7 +557,9 @@ bool hasKey(AstNode node) {
   final operation = request['operation'];
   final site = select(operation == 'insert' ? 'target' : 'widget');
   final edits = <Patch>[];
-  if (operation == 'property' || operation == 'resize') {
+  if (operation == 'asset') {
+    edits.addAll(assetEdits(site, request));
+  } else if (operation == 'property' || operation == 'resize') {
     final properties = propertiesFor(site);
     if (operation == 'property') {
       final property =
@@ -595,6 +646,143 @@ String slice(Site site) =>
 bool sameScope(Site a, Site b) =>
     a.scope.length == b.scope.length &&
     a.scope.indexed.every((entry) => identical(entry.$2, b.scope[entry.$1]));
+
+List<Patch> assetEdits(Site site, Map<String, dynamic> request) {
+  final asset = request['asset'] as Map<String, dynamic>;
+  final path = asset['path'] as String;
+  if (!RegExp(r'^assets/wally/[a-f0-9-]{36}\.[a-z]+$').hasMatch(path)) {
+    reject('This asset has no usable Flutter path.');
+  }
+  final family = asset['family'] as String?;
+  if (family != null) {
+    if (site.type != 'Text' ||
+        !site.material ||
+        !RegExp(r'^WallyFont_[a-f0-9]{32}$').hasMatch(family)) {
+      reject('Choose a Text widget with a Material import to apply this font.');
+    }
+    final style = site.arg('style');
+    if (style == null) {
+      return [
+        addArgument(
+          site.node.argumentList,
+          "style: const TextStyle(fontFamily: '$family')",
+        ),
+      ];
+    }
+    if (style is InstanceCreationExpression &&
+        style.constructorName.element?.enclosingElement.name == 'TextStyle') {
+      final familyArgument = named(
+        style.argumentList,
+        'fontFamily',
+      )?.expression;
+      return [
+        familyArgument == null
+            ? addArgument(style.argumentList, "fontFamily: '$family'")
+            : (familyArgument.offset, familyArgument.end, "'$family'"),
+      ];
+    }
+    if (site.node.isConst || site.node.inConstantContext) {
+      reject(
+        'This constant Text widget uses a shared style. Edit the style in Dart or with AI.',
+      );
+    }
+    return [
+      (
+        style.offset,
+        style.end,
+        "(${style.toSource()} ?? const TextStyle()).copyWith(fontFamily: '$family')",
+      ),
+    ];
+  }
+  if (!{'Image', 'SvgPicture', 'Icon'}.contains(site.type) ||
+      site.node.inConstantContext) {
+    reject('Choose an image or icon outside of a constant layout.');
+  }
+  final svg = asset['extension'] == 'svg';
+  final sameKind = svg ? site.type == 'SvgPicture' : site.type == 'Image';
+  final name = site.node.constructorName.type.toSource();
+  final common = {
+    'key',
+    'width',
+    'height',
+    'fit',
+    'alignment',
+    'semanticsLabel',
+  };
+  final imageOptions = {
+    'repeat',
+    'centerSlice',
+    'matchTextDirection',
+    'gaplessPlayback',
+    'filterQuality',
+    'opacity',
+    'color',
+    'colorBlendMode',
+    'excludeFromSemantics',
+    'frameBuilder',
+    'errorBuilder',
+    'isAntiAlias',
+  };
+  final args = <String>[];
+  for (final argument
+      in site.node.argumentList.arguments.whereType<NamedExpression>()) {
+    final label = argument.name.label.name;
+    if (common.contains(label) ||
+        (sameKind &&
+            (svg
+                ? !{
+                    'headers',
+                    'httpClient',
+                    'package',
+                    'bundle',
+                  }.contains(label)
+                : imageOptions.contains(label)))) {
+      args.add(argument.toSource());
+    }
+  }
+  final size = site.type == 'Icon' ? site.arg('size') : null;
+  if (size != null)
+    args.addAll(['width: ${size.toSource()}', 'height: ${size.toSource()}']);
+  final edits = <Patch>[];
+  var widget = sameKind ? name : 'Image';
+  if (!svg && !sameKind && !site.material) {
+    reject(
+      'This file needs an unprefixed Flutter Material import to insert an image.',
+    );
+  }
+  if (svg && !sameKind) {
+    const uri = 'package:flutter_svg/flutter_svg.dart';
+    final imports = site.result.unit.directives.whereType<ImportDirective>();
+    final existing = imports
+        .where(
+          (directive) =>
+              directive.uri.stringValue == uri && directive.combinators.isEmpty,
+        )
+        .firstOrNull;
+    if (existing != null) {
+      final prefix = existing.prefix?.name;
+      widget = prefix == null ? 'SvgPicture' : '$prefix.SvgPicture';
+    } else {
+      var prefix = 'wallySvg';
+      while (site.source.contains(prefix)) {
+        prefix += '_';
+      }
+      widget = '$prefix.SvgPicture';
+      final library = site.result.unit.directives
+          .whereType<LibraryDirective>()
+          .firstOrNull;
+      final offset =
+          imports.firstOrNull?.offset ??
+          library?.end ??
+          site.result.unit.scriptTag?.end ??
+          0;
+      edits.add((offset, offset, "\nimport '$uri' as $prefix;\n"));
+    }
+  }
+  final arguments = ["'$path'", ...args].join(', ');
+  edits.add((site.node.offset, site.node.end, '$widget.asset($arguments)'));
+  return edits;
+}
 
 List<Patch> remove(Expression node) {
   final comma = node.endToken.next;

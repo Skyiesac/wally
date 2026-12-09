@@ -13,6 +13,7 @@ import type {
   BuildRequest,
   App,
   AppWorkspace,
+  ProjectAsset,
   VisualWidget,
   WorkspaceEditRequest,
   WorkspaceTurn,
@@ -48,7 +49,7 @@ class APIClient {
       response = await fetch(url, {
         ...options,
         headers: {
-          'Content-Type': 'application/json',
+          'Content-Type': options?.body instanceof Blob ? 'application/octet-stream' : 'application/json',
           ...options?.headers,
         },
       })
@@ -70,6 +71,64 @@ class APIClient {
     } catch {
       throw new APIError('Wally’s API response ended before valid JSON arrived.')
     }
+  }
+
+  private projectKeys = new Map<string, string>()
+
+  saveProjectKey(appId: string, key: string) {
+    this.projectKeys.set(appId, key)
+    try { localStorage.setItem(`wally:project-key:${appId}`, key) } catch {}
+  }
+
+  getProjectKey(appId: string): string | undefined {
+    let key = this.projectKeys.get(appId)
+    try { key ??= localStorage.getItem(`wally:project-key:${appId}`) ?? undefined } catch {}
+    return key
+  }
+
+  private projectHeaders(appId: string): Record<string, string> {
+    const key = this.getProjectKey(appId)
+    return key ? { 'X-Wally-Project-Key': key } : {}
+  }
+
+  async listAssets(appId: string): Promise<ProjectAsset[]> {
+    return this.request(`/api/apps/${appId}/assets`, { headers: this.projectHeaders(appId), cache: 'no-store' })
+  }
+
+  async uploadAsset(appId: string, file: File): Promise<ProjectAsset> {
+    const query = new URLSearchParams({ name: file.name })
+    return this.request(`/api/apps/${appId}/assets?${query}`, {
+      method: 'POST', headers: this.projectHeaders(appId), body: file,
+    })
+  }
+
+  async updateAsset(appId: string, asset: ProjectAsset, name: string, kind: ProjectAsset['kind']): Promise<ProjectAsset> {
+    return this.request(`/api/apps/${appId}/assets/${asset.id}`, {
+      method: 'PATCH', headers: { ...this.projectHeaders(appId), 'If-Match': `"${asset.revision}"` }, body: JSON.stringify({ name, kind }),
+    })
+  }
+
+  async deleteAsset(appId: string, asset: ProjectAsset, confirm: boolean): Promise<{ removed: boolean }> {
+    return this.request(`/api/apps/${appId}/assets/${asset.id}?confirm_referenced=${confirm}`, {
+      method: 'DELETE', headers: { ...this.projectHeaders(appId), 'If-Match': `"${asset.revision}"` },
+    })
+  }
+
+  async replaceAsset(appId: string, versionId: string, asset: ProjectAsset, file: File): Promise<{ edit: WorkspaceTurn | null }> {
+    const query = new URLSearchParams({ filename: file.name, base_version_id: versionId })
+    return this.request(`/api/apps/${appId}/assets/${asset.id}?${query}`, {
+      method: 'PUT', headers: { ...this.projectHeaders(appId), 'If-Match': `"${asset.revision}"` }, body: file,
+    })
+  }
+
+  async assetContent(appId: string, asset: ProjectAsset, signal?: AbortSignal): Promise<Blob> {
+    const response = await fetch(`${this.baseURL}/api/apps/${appId}/assets/${asset.id}/content`, {
+      headers: this.projectHeaders(appId), cache: 'no-store', signal,
+    })
+    if (!response.ok) {
+      throw new APIError('Wally couldn’t open this asset.', response.status)
+    }
+    return response.blob()
   }
 
   private async connectionError(): Promise<Error> {
@@ -173,10 +232,12 @@ class APIClient {
 
   // App endpoints
   async createApp(request: CreateAppRequest): Promise<App> {
-    return this.request<App>('/api/apps', {
+    const app = await this.request<App>('/api/apps', {
       method: 'POST',
       body: JSON.stringify(request),
     })
+    if (app.project_key) this.saveProjectKey(app.id, app.project_key)
+    return app
   }
 
   async listApps(userId: string): Promise<App[]> {
@@ -184,19 +245,37 @@ class APIClient {
   }
 
   async getApp(appId: string): Promise<App> {
-    return this.request<App>(`/api/apps/${appId}`)
+    return this.request<App>(`/api/apps/${appId}`, { headers: this.projectHeaders(appId) })
   }
 
   async getAppProject(appId: string, revisionId: string): Promise<FlutterProject> {
-    return this.request(`/api/apps/${appId}/project?revision_id=${encodeURIComponent(revisionId)}`, { cache: 'no-store' })
+    return this.request(`/api/apps/${appId}/project?revision_id=${encodeURIComponent(revisionId)}`, { cache: 'no-store', headers: this.projectHeaders(appId) })
+  }
+
+  async downloadAppSource(appId: string, revisionId: string): Promise<Blob> {
+    const query = new URLSearchParams({ revision_id: revisionId })
+    const result = await fetch(`${this.baseURL}/api/apps/${appId}/source.zip?${query}`, {
+      headers: this.projectHeaders(appId),
+    })
+    if (!result.ok) throw new APIError('Wally couldn’t download the source archive.', result.status)
+    return result.blob()
+  }
+
+  async syncAppToGitHub(appId: string, revisionId: string, repository: string, branch: string, token: string):
+    Promise<{ sha: string; folder: string; changed: boolean }> {
+    return this.request(`/api/apps/${appId}/github-sync`, {
+      method: 'POST', headers: this.projectHeaders(appId),
+      body: JSON.stringify({ revision_id: revisionId, repository, branch, token }),
+    })
   }
 
   async getAppWorkspace(appId: string): Promise<AppWorkspace> {
-    return this.request(`/api/apps/${appId}/workspace`, { cache: 'no-store', signal: AbortSignal.timeout(8000) })
+    return this.request(`/api/apps/${appId}/workspace`, { cache: 'no-store', signal: AbortSignal.timeout(8000), headers: this.projectHeaders(appId) })
   }
 
   async submitWorkspaceEdit(appId: string, request: WorkspaceEditRequest): Promise<WorkspaceTurn> {
     return this.request(`/api/apps/${appId}/edits`, {
+      headers: this.projectHeaders(appId),
       method: 'POST',
       body: JSON.stringify(request),
       signal: AbortSignal.timeout(10000),
@@ -205,6 +284,7 @@ class APIClient {
 
   async refineApp(appId: string, request: RefineAppRequest): Promise<GenerationResponse> {
     return this.request<GenerationResponse>(`/api/apps/${appId}/refine`, {
+      headers: this.projectHeaders(appId),
       method: 'PUT',
       body: JSON.stringify(request),
     })
@@ -212,6 +292,7 @@ class APIClient {
 
   async saveAppSource(appId: string, request: SaveAppSourceRequest): Promise<App> {
     return this.request(`/api/apps/${appId}/source`, {
+      headers: this.projectHeaders(appId),
       method: 'PUT',
       body: JSON.stringify(request),
     })
@@ -219,6 +300,7 @@ class APIClient {
 
   async deleteApp(appId: string): Promise<{ message: string }> {
     return this.request(`/api/apps/${appId}`, {
+      headers: this.projectHeaders(appId),
       method: 'DELETE',
     })
   }
@@ -226,6 +308,7 @@ class APIClient {
   // Build endpoints
   async createBuild(request: BuildRequest): Promise<Build> {
     return this.request<Build>('/api/builds', {
+      headers: this.projectHeaders(request.app_id),
       method: 'POST',
       body: JSON.stringify(request),
     })

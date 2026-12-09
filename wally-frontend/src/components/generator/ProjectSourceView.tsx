@@ -121,6 +121,68 @@ function ExplorerIcon({ name, className = '' }: {
   )
 }
 
+function ProjectExportControls({ appId, revisionId }: { appId: string; revisionId: string }) {
+  const [github, setGitHub] = useState(false)
+  const [repository, setRepository] = useState('')
+  const [branch, setBranch] = useState('main')
+  const [token, setToken] = useState('')
+  const [working, setWorking] = useState(false)
+  const [result, setResult] = useState<{ message: string; url?: string; error?: boolean }>()
+  const field = 'min-w-0 flex-1 rounded-md border border-[#dec2a9] bg-[#fffaf4] px-2 py-1.5 text-xs'
+  const action = 'rounded-md bg-[#fffaf4] px-2 py-1.5 text-xs font-medium text-clay-900 disabled:opacity-50'
+
+  async function exportProject(sync: boolean) {
+    setWorking(true)
+    setResult(undefined)
+    try {
+      if (sync) {
+        const { sha, folder, changed } = await apiClient.syncAppToGitHub(appId, revisionId, repository, branch, token)
+        setResult({
+          message: changed ? `Synced to ${folder}` : 'GitHub is already up to date.',
+          url: `https://github.com/${repository}/tree/${sha}/${folder}`,
+        })
+      } else {
+        const url = URL.createObjectURL(await apiClient.downloadAppSource(appId, revisionId))
+        const link = document.createElement('a')
+        link.href = url
+        link.download = 'wally-flutter-project.zip'
+        link.click()
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      }
+    } catch (error) {
+      setResult({ message: error instanceof Error ? error.message : 'Wally couldn’t export the project.', error: true })
+    } finally {
+      setWorking(false)
+      if (sync) setToken('')
+    }
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={action} disabled={working} onClick={() => void exportProject(false)}>Download source ZIP</button>
+        <button type="button" className={action} aria-expanded={github} onClick={() => setGitHub(!github)}>Sync to GitHub</button>
+      </div>
+      {github && (
+        <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); void exportProject(true) }}>
+          <input className={field} aria-label="GitHub repository" placeholder="owner/repository" required
+            value={repository} onChange={(event) => setRepository(event.target.value.trim())} />
+          <input className={field} aria-label="Existing GitHub branch" placeholder="Existing branch" required
+            value={branch} onChange={(event) => setBranch(event.target.value.trim())} />
+          <input className={field} aria-label="GitHub access token" placeholder="GitHub token" required type="password" autoComplete="off"
+            value={token} onChange={(event) => setToken(event.target.value.trim())} />
+          <button className={action} disabled={working}>{working ? 'Working…' : 'Sync project'}</button>
+        </form>
+      )}
+      {result && (
+        <p role={result.error ? 'alert' : 'status'} className={`text-xs ${result.error ? 'text-red-800' : 'text-clay-900'}`}>
+          {result.message}{result.url && <> · <a href={result.url} target="_blank" rel="noreferrer" className="underline">View on GitHub</a></>}
+        </p>
+      )}
+    </div>
+  )
+}
+
 export function ProjectSourceView({
   appId, revisionId, previewId, buildId, buildReady, active, filePath, onFilePath, sourceTarget,
   draft, onDraft, onSave, busy,
@@ -200,6 +262,7 @@ export function ProjectSourceView({
             </div>
           )}
         </div>
+        {scope === 'current' && <ProjectExportControls appId={appId} revisionId={revisionId} />}
       </header>
 
       {project.isPending && <p role="status" className="p-4 text-sm text-clay-800">Loading project files…</p>}

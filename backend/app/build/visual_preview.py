@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 SCRIPTS = Path(__file__).parent
 PROBE = "lib/wally_visual_probe.dart"
 MANIFEST = "wally-widgets.json"
-MAPPING_VERSION = 3
+MAPPING_VERSION = 4
 EDITOR_MAP_DIR = ".editor-maps"
 
 

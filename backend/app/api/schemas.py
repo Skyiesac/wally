@@ -63,9 +63,10 @@ class GenerationResponse(BaseModel):
 
 
 class AppResponse(BaseModel):
+    project_key: str | None = None
     id: str
     name: str
-    description: str
+    description: str | None
     original_prompt: str
     package_name: str
     created_at: datetime

@@ -3,10 +3,12 @@ import uuid
 from tempfile import TemporaryDirectory
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.project_access import issue_project_key, require_project_access
+from app.api.routes.app_edits import ensure_idle
 from app.api.routes.generation import to_generation_response
 from app.api.schemas import AppResponse, CreateAppRequest, GenerationResponse, RefineAppRequest, SaveAppSourceRequest
 from app.build.project_source import ProjectSource, app_project_config, latest_app_version, read_project_source
@@ -36,6 +38,8 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
         package_name=TemplateManager.sanitize_package_name(app_id),
     )
     db.add(app)
+    db.flush()
+    key = issue_project_key(db, app.id)
     metadata = {"requirements": request.requirements.model_dump(mode="json")} if (
         request.requirements.style_id or request.requirements.answers
     ) else None
@@ -65,7 +69,7 @@ async def create_app(request: CreateAppRequest, db: Session = Depends(get_db)):
     )
     db.commit()
     db.refresh(app)
-    return app
+    return AppResponse.model_validate(app).model_copy(update={"project_key": key})
 
 
 @router.get("", response_model=List[AppResponse])
@@ -80,7 +84,8 @@ async def list_apps(user_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{app_id}", response_model=AppResponse)
-async def get_app(app_id: str, db: Session = Depends(get_db)):
+async def get_app(app_id: str, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(default=None)):
+    require_project_access(db, app_id, x_wally_project_key)
     """Get app details."""
     app = db.query(App).filter(App.id == app_id).first()
     if app is None:
@@ -89,7 +94,8 @@ async def get_app(app_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{app_id}/project", response_model=ProjectSource)
-def get_app_project(app_id: str, revision_id: str | None = None, db: Session = Depends(get_db)):
+def get_app_project(app_id: str, revision_id: str | None = None, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(default=None)):
+    require_project_access(db, app_id, x_wally_project_key)
     app = db.get(App, app_id)
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
@@ -109,6 +115,7 @@ def save_app_source(db: Session, app_id: str, base_source: str, code: str, promp
     app = db.scalar(select(App).where(App.id == app_id).with_for_update().execution_options(populate_existing=True))
     if app is None:
         raise HTTPException(status_code=404, detail="App not found")
+    ensure_idle(db, app_id)
     latest = latest_app_version(db, app_id)
     if latest and (latest.generation_metadata or {}).get("project_files"):
         raise HTTPException(status_code=409, detail="Open the app workspace to update this project.")
@@ -133,7 +140,8 @@ def save_app_source(db: Session, app_id: str, base_source: str, code: str, promp
 
 
 @router.put("/{app_id}/source", response_model=AppResponse)
-def update_app_source(app_id: str, request: SaveAppSourceRequest, db: Session = Depends(get_db)):
+def update_app_source(app_id: str, request: SaveAppSourceRequest, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(default=None)):
+    require_project_access(db, app_id, x_wally_project_key)
     validation = validate_dart_code(request.generated_code)
     if not validation.is_valid:
         raise HTTPException(status_code=422, detail="Wally couldn’t save this version of the generated app.")
@@ -141,7 +149,8 @@ def update_app_source(app_id: str, request: SaveAppSourceRequest, db: Session = 
 
 
 @router.put("/{app_id}/refine", response_model=GenerationResponse)
-async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depends(get_db)):
+async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(default=None)):
+    require_project_access(db, app_id, x_wally_project_key)
     """Refine existing app."""
     app = db.query(App).filter(App.id == app_id).first()
     if app is None:
@@ -168,7 +177,8 @@ async def refine_app(app_id: str, request: RefineAppRequest, db: Session = Depen
 
 
 @router.delete("/{app_id}")
-async def delete_app(app_id: str, db: Session = Depends(get_db)):
+async def delete_app(app_id: str, db: Session = Depends(get_db), x_wally_project_key: str | None = Header(default=None)):
+    require_project_access(db, app_id, x_wally_project_key)
     """Delete app."""
     app = db.query(App).filter(App.id == app_id).first()
     if app is None:

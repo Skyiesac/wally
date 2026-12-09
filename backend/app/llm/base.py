@@ -7,7 +7,13 @@ from pydantic import BaseModel
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
 
 
+ImageInput = tuple[str, bytes]
+
+
 class LLMProvider(ABC):
+    async def generate_with_images(self, prompt: str, system_prompt: str, images: list[ImageInput]) -> str:
+        return await self.generate(prompt, system_prompt)
+
     async def generate_structured(
         self, prompt: str, system_prompt: str, response_model: type[ResponseModel],
     ) -> ResponseModel:

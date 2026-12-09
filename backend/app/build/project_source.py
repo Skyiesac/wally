@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.build.project_assets import asset_blobs
 from app.build.template_manager import ProjectConfig
 from app.generation.requirements import ProjectRequirements
 from app.models.app_models import App, AppVersion, Build
@@ -67,6 +68,8 @@ def app_project_config(
         version=version,
         build_number=(last_build or 0) + 1,
         project_files=project_files,
+        project_assets=metadata.get("assets", {}),
+        asset_blobs=asset_blobs(db, app.id, metadata.get("assets", {})),
         style_id=requirements.style_id,
     )
 
@@ -75,13 +78,15 @@ def project_source_key(build_id: str) -> str:
     return f"builds/{build_id}/project-source.json"
 
 
+def project_paths(project: Path) -> list[Path]:
+    paths = {path for pattern in PROJECT_FILES for path in project.glob(pattern)}
+    return sorted(path for path in paths if path.is_file() and path.resolve().is_relative_to(project))
+
+
 def read_project_source(project_dir: str, apk_path: str | None = None) -> ProjectSource:
     project = Path(project_dir).resolve()
-    paths = {path for pattern in PROJECT_FILES for path in project.glob(pattern)}
     files = []
-    for path in sorted(paths):
-        if not path.is_file() or not path.resolve().is_relative_to(project):
-            continue
+    for path in project_paths(project):
         relative = path.relative_to(project).as_posix()
         contents = path.read_bytes()
         try:

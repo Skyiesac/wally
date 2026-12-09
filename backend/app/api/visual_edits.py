@@ -1,4 +1,5 @@
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -11,6 +12,12 @@ class PropertyEdit(BaseModel):
     widget: WidgetId
     property: str = Field(max_length=60)
     value: str = Field(max_length=10000)
+
+
+class AssetEdit(BaseModel):
+    operation: Literal["asset"]
+    widget: WidgetId
+    asset_id: UUID
 
 
 class ResizeEdit(BaseModel):
@@ -40,6 +47,6 @@ class ItemEdit(BaseModel):
 
 
 VisualEdit = Annotated[
-    PropertyEdit | ResizeEdit | MoveEdit | InsertEdit | ItemEdit,
+    PropertyEdit | AssetEdit | ResizeEdit | MoveEdit | InsertEdit | ItemEdit,
     Field(discriminator="operation"),
 ]

@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode, type RefObject } from 'react'
-import type { VisualOperation, VisualProperty, VisualWidget } from '@/lib/api/types'
+import { ASSET_DRAG_TYPE, type VisualOperation, type VisualProperty, type VisualWidget } from '@/lib/api/types'
 import { canEdit, components, findDrop, hitWidgets, type DragItem, type Drop, type Point, type Rect, type WidgetBox } from './visualLayout'
 
 export type VisualControls = {
@@ -12,6 +12,7 @@ export type VisualControls = {
   onSelect: (id?: string) => void
   onChange: (operation: VisualOperation) => void
   onSource: (path: string) => void
+  onPrompt: (id: string, widget: VisualWidget, repeated: boolean, useSite?: string) => void
 }
 
 type PointerDrag = {
@@ -81,12 +82,13 @@ export function VisualPreviewEditor({
   const [instance, setInstance] = useState<number>()
   const [hover, setHover] = useState<WidgetBox>()
   const [drop, setDrop] = useState<Drop>()
+  const [assetHover, setAssetHover] = useState<WidgetBox>()
   const [resize, setResize] = useState<Rect>()
   const [component, setComponent] = useState<string>()
   const pointer = useRef<PointerDrag>()
   const surface = useRef<HTMLDivElement>(null)
   const nativeDrag = useRef<string>()
-  const { enabled, widgets, selectedId, disabled, onSelect, onChange, onSource } = controls
+  const { enabled, widgets, selectedId, disabled, onSelect, onChange, onSource, onPrompt } = controls
 
   useEffect(() => {
     if (!enabled || !interactive) return
@@ -120,6 +122,8 @@ export function VisualPreviewEditor({
     boxes.find((box) => box.id === selectedId)
   const metadata = selected && widgets[selected.id]
   const parent = selected && boxes.find((box) => box.instance === selected.parent)
+  const screen = boxes.filter((box) => widgets[box.id]?.type === 'Scaffold')
+    .sort((a, b) => b.width * b.height - a.width * a.height)[0]
   const layoutParent = metadata?.parent ? widgets[metadata.parent] : undefined
   const editable = !!selected && canEdit(selected, boxes, widgets)
   let editableParent = !editable ? parent : undefined
@@ -142,6 +146,30 @@ export function VisualPreviewEditor({
     setInstance(box?.instance)
     onSelect(box?.id)
     if (box) setPropertiesOpen(true)
+  }
+
+  function promptFor(box: WidgetBox, widget: VisualWidget) {
+    const repeated = boxes.filter((candidate) => candidate.id === box.id).length > 1
+    let caller = boxes.find((candidate) => candidate.instance === box.parent)
+    while (caller) {
+      const site = widgets[caller.id]
+      if (site.custom && site.type === widget.component && boxes.filter((candidate) => candidate.id === caller?.id).length === 1) {
+        onPrompt(box.id, widget, repeated, caller.id)
+        return
+      }
+      const current = caller
+      caller = boxes.find((candidate) => candidate.instance === current.parent && candidate.depth < current.depth)
+    }
+    onPrompt(box.id, widget, repeated)
+  }
+
+  function assetTarget(at: Point, font?: boolean) {
+    return hitWidgets(boxes, at).find((box) => {
+      const widget = widgets[box.id]
+      const canApplyFont = widget.acceptsFont ?? (widget.type === 'Text' && !widget.constant)
+      const canApplyImage = widget.acceptsImage ?? (['Image', 'SvgPicture', 'Icon'].includes(widget.type) && !widget.constant)
+      return ((font !== false && canApplyFont) || (font !== true && canApplyImage)) && canEdit(box, boxes, widgets)
+    })
   }
 
   function target(at: Point, item: DragItem) {
@@ -238,6 +266,13 @@ export function VisualPreviewEditor({
         if (!pointer.current) setDrop(undefined)
       }}
       onDragOver={(event) => {
+        if (!disabled && event.dataTransfer.types.includes(ASSET_DRAG_TYPE)) {
+          event.preventDefault()
+          const box = assetTarget(point(event))
+          event.dataTransfer.dropEffect = box ? 'copy' : 'none'
+          setAssetHover(box)
+          return
+        }
         const name = nativeDrag.current
         if (!name || disabled) return
         event.preventDefault()
@@ -245,21 +280,50 @@ export function VisualPreviewEditor({
         event.dataTransfer.dropEffect = next ? 'copy' : 'none'
         setDrop(next)
       }}
-      onDragLeave={() => setDrop(undefined)}
+      onDragLeave={() => { setDrop(undefined); setAssetHover(undefined) }}
       onDrop={(event) => {
         const name = nativeDrag.current
         event.preventDefault()
+        const data = event.dataTransfer.getData(ASSET_DRAG_TYPE)
+        if (data && !disabled) {
+          try {
+            const asset = JSON.parse(data)
+            const box = assetTarget(point(event), asset.font)
+            if (box && typeof asset.id === 'string') {
+              select(box)
+              onChange({ operation: 'asset', widget: box.id, asset_id: asset.id })
+            }
+          } catch {
+            // Ignore drags without Wally asset data.
+          }
+        }
+        setAssetHover(undefined)
         if (name && !disabled) insert(name, point(event))
         setDrop(undefined)
       }}>
       {!selected && hover && !drop && (
         <div className="pointer-events-none absolute outline outline-1 outline-[#bd8662]/70" style={rectStyle(hover)} />
       )}
+      {assetHover && (
+        <div className="pointer-events-none absolute rounded-sm outline outline-2 outline-[#a86e45]" style={rectStyle(assetHover)} />
+      )}
+      {selected && metadata && (
+        <div role="toolbar" aria-label="Selected widget"
+          className="absolute z-20 flex max-w-full items-center gap-1 whitespace-nowrap rounded-lg border border-[#dec2a9] bg-[#fffaf4] p-1 text-xs text-clay-900 shadow-sm"
+          style={{ left: Math.max(0, Math.min(selected.x, (surface.current?.clientWidth ?? 320) - 265)),
+            top: selected.y >= 38 ? selected.y - 36 : Math.min(selected.y + selected.height + 3, (surface.current?.clientHeight ?? 650) - 34) }}
+          onPointerDown={(event) => event.stopPropagation()} onPointerUp={(event) => event.stopPropagation()}>
+          <span className="max-w-20 truncate px-1" title={metadata.type}>{metadata.type}</span>
+          <button type="button" disabled={disabled} className={button}
+            onClick={() => promptFor(selected, metadata)}>
+            Edit with AI
+          </button>
+          {parent && <button type="button" className={button} onClick={() => select(parent)}>Parent</button>}
+          <button type="button" className={button} aria-label="Clear selection" onClick={() => select()}>×</button>
+        </div>
+      )}
       {selected && (
         <div className="pointer-events-none absolute outline outline-1 outline-[#a96c47]" style={rectStyle(resize ?? selected)}>
-          <span className="absolute left-0 top-0 whitespace-nowrap bg-[#804925] px-1.5 text-[10px] leading-4 text-white">
-            {metadata?.type} · {Math.round((resize ?? selected).width)} × {Math.round((resize ?? selected).height)}
-          </span>
           {resizable && editable && !disabled && (
             <button type="button" aria-label="Drag to resize" title="Drag to resize"
               onPointerDown={startResize}
@@ -285,6 +349,9 @@ export function VisualPreviewEditor({
             className="flex w-full justify-between text-sm font-semibold text-clay-900">
             Properties <span aria-hidden>{propertiesOpen ? '−' : '+'}</span>
           </button>
+          {screen && selected?.id !== screen.id && (
+            <button type="button" className={`${button} mt-1`} onClick={() => select(screen)}>Select screen</button>
+          )}
           {propertiesOpen && (
             <div className="mt-2 space-y-2" key={selected?.id}>
               {selected && metadata ? (

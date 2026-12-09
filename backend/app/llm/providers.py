@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from base64 import b64encode
 from typing import AsyncGenerator
 
 from anthropic import AsyncAnthropic
@@ -10,7 +11,7 @@ from httpx import RequestError, TimeoutException
 from openai import AsyncOpenAI
 
 from app.config import settings
-from .base import LLMProvider
+from .base import ImageInput, LLMProvider
 
 logger = logging.getLogger("uvicorn.error")
 GEMINI_DEFAULT_MODELS = {"gemini-3.8-flash", "gemini-flash-latest"}
@@ -42,12 +43,23 @@ class OpenAIProvider(LLMProvider):
         return {"temperature": self.temperature, "max_tokens": self.max_tokens}
 
     async def generate(self, prompt: str, system_prompt: str) -> str:
+        return await self._generate(prompt, system_prompt)
+
+    async def generate_with_images(self, prompt: str, system_prompt: str, images: list[ImageInput]) -> str:
+        content = [
+            {"type": "text", "text": prompt},
+            *[{"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64encode(data).decode('ascii')}"}}
+              for mime, data in images],
+        ]
+        return await self._generate(content, system_prompt)
+
+    async def _generate(self, content: str | list[dict], system_prompt: str) -> str:
         try:
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
+                    {"role": "user", "content": content},
                 ],
                 **self._completion_options(),
             )
@@ -87,11 +99,22 @@ class AnthropicProvider(LLMProvider):
         self.max_tokens = max_tokens
 
     async def generate(self, prompt: str, system_prompt: str) -> str:
+        return await self._generate(prompt, system_prompt)
+
+    async def generate_with_images(self, prompt: str, system_prompt: str, images: list[ImageInput]) -> str:
+        content = [
+            {"type": "text", "text": prompt},
+            *[{"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64encode(data).decode("ascii")}}
+              for mime, data in images],
+        ]
+        return await self._generate(content, system_prompt)
+
+    async def _generate(self, content: str | list[dict], system_prompt: str) -> str:
         try:
             response = await self.client.messages.create(
                 model=self.model,
                 system=system_prompt,
-                messages=[{"role": "user", "content": prompt}],
+                messages=[{"role": "user", "content": content}],
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
@@ -168,8 +191,8 @@ class GeminiProvider(LLMProvider):
     async def _generate_content(
         self,
         model: str,
-        prompt: str,
-        system_prompt: str,
+        prompt: str | list[genai_types.Part],
+        system_prompt: str | list[genai_types.Part],
     ) -> genai_types.GenerateContentResponse:
         # Leave time for model discovery and another attempt within the edit job.
         timeout = GEMINI_EDIT_ATTEMPT_TIMEOUT if self.temperature <= 0.2 else None
@@ -177,7 +200,7 @@ class GeminiProvider(LLMProvider):
             return await self._request_content(model, prompt, system_prompt)
 
     async def _request_content(
-        self, model: str, prompt: str, system_prompt: str,
+        self, model: str, prompt: str | list[genai_types.Part], system_prompt: str | list[genai_types.Part],
     ) -> genai_types.GenerateContentResponse:
         thinking_level = self._thinking_level(model)
         config = self._config(system_prompt, thinking_level=thinking_level)
@@ -192,7 +215,14 @@ class GeminiProvider(LLMProvider):
                 )
             raise
 
-    async def generate(self, prompt: str, system_prompt: str) -> str:
+    async def generate_with_images(self, prompt: str | list[genai_types.Part], system_prompt: str | list[genai_types.Part], images: list[ImageInput]) -> str:
+        return await self.generate(
+            [genai_types.Part.from_text(text=prompt),
+             *(genai_types.Part.from_bytes(data=data, mime_type=mime) for mime, data in images)],
+            system_prompt,
+        )
+
+    async def generate(self, prompt: str | list[genai_types.Part], system_prompt: str | list[genai_types.Part]) -> str:
         model = self.model
         try:
             response = await self._generate_content(model, prompt, system_prompt)
@@ -210,8 +240,8 @@ class GeminiProvider(LLMProvider):
         self,
         model: str,
         failure: str,
-        prompt: str,
-        system_prompt: str,
+        prompt: str | list[genai_types.Part],
+        system_prompt: str | list[genai_types.Part],
     ) -> genai_types.GenerateContentResponse:
         primary_failure = f"{model} {failure}."
         try:

@@ -2,7 +2,7 @@ import enum
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Enum, ForeignKey, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..database import Base
@@ -102,3 +102,30 @@ class Build(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     app: Mapped["App"] = relationship(back_populates="builds")
+
+
+class ProjectAccess(Base):
+    __tablename__ = "project_access"
+
+    app_id: Mapped[str] = mapped_column(ForeignKey("apps.id", ondelete="CASCADE"), primary_key=True)
+    key_hash: Mapped[str] = mapped_column(String(64))
+
+
+class AssetBlob(Base):
+    __tablename__ = "asset_blobs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=generate_uuid)
+    app_id: Mapped[str] = mapped_column(ForeignKey("apps.id", ondelete="CASCADE"), index=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class ProjectAsset(Base):
+    __tablename__ = "project_assets"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=generate_uuid)
+    app_id: Mapped[str] = mapped_column(ForeignKey("apps.id", ondelete="CASCADE"), index=True)
+    blob_id: Mapped[str] = mapped_column(ForeignKey("asset_blobs.id"))
+    name: Mapped[str] = mapped_column(String(120))
+    kind: Mapped[str] = mapped_column(String(20))
+    extension: Mapped[str] = mapped_column(String(5))
+    deleted: Mapped[bool] = mapped_column(default=False)
