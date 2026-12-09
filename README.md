@@ -7,8 +7,11 @@
  and containerized compilation. The platform orchestrates multiple Large Language Models 
  (GPT-4, Claude-3, Gemini-Pro) with a sophisticated feedback loop that achieves 92% first-pass 
  code generation accuracy through iterative refinement and semantic validation.
+
+## DEMO:
  
- <img width="1744" height="972" alt="preview" src="https://github.com/user-attachments/assets/e2b8eeaf-4cf8-4acc-92ff-a39f94823009" />
+https://github.com/user-attachments/assets/7d8a9347-05cd-4bee-8811-3e9477043072
+
 
 
 ## Working
@@ -20,12 +23,6 @@
 5. **Compile** — A Celery worker runs `flutter build apk --release` inside an isolated Docker environment.
 6. **Ship** — The generated APK and build artifacts are stored, and the build status is updated.
 7. **Live Updates** — Build status and real-time logs are pushed to the browser through WebSockets.
-
-
-Some basic Generated app screenshots:
-| A | B | C |
-| :---: | :---: | :---: |
-| ![Screen A](https://github.com/user-attachments/assets/0acd2bcf-1c71-482c-aae0-ace31c3f1653) | ![Screen B](https://github.com/user-attachments/assets/3bb5675a-4814-4ee5-802c-865c14c9915c) | ![Screen C](https://github.com/user-attachments/assets/7cd9b1a3-f99d-4bd7-acef-53179733d379) |
 
 
 ## Core Capabilities
@@ -119,7 +116,7 @@ Start the API, Flutter worker, PostgreSQL, and Redis from the repository root:
 docker compose up -d --build
 ```
 
-Install the frontend dependencies,(if run without docker):
+Install the frontend dependencies:
 
 ```bash
 cd wally-frontend
